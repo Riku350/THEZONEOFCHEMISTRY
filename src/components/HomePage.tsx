@@ -356,20 +356,21 @@ export const HomePage: React.FC<HomePageProps> = ({
                 const showLinks =
                   b.socialLinksActive !== false &&
                   Boolean(b.whatsappUrl || b.telegramUrl || b.instagramUrl);
-                const batchTeacherBanners = teacherBanners.filter(
-                  (tb) =>
-                    tb.status === 'approved' &&
-                    tb.active &&
-                    (tb.batchId === b.id ||
-                      (tb.className &&
-                        b.className &&
-                        tb.className.toLowerCase() === b.className.toLowerCase()))
-                );
+                const batchTeacherBanners = teacherBanners.filter((tb) => {
+                  if (tb.status !== 'approved' || !tb.active) return false;
+                  if (tb.batchId) return tb.batchId === b.id;
+                  return (
+                    tb.batchName.trim().toLowerCase() === b.name.trim().toLowerCase() &&
+                    (!tb.batchTiming ||
+                      tb.batchTiming.trim().toLowerCase() === b.timing.trim().toLowerCase())
+                  );
+                });
                 return (
                   <div
                     key={b.id}
                     className="p-4 space-y-3 hover:bg-gray-50/70 transition-colors"
                   >
+                    {/* Approved Teacher Banners strictly for this exact batch */}
                     {batchTeacherBanners.map((tb) => (
                       <div
                         key={tb.id}
@@ -420,6 +421,18 @@ export const HomePage: React.FC<HomePageProps> = ({
                       </div>
                     ))}
 
+                    {/* Batch Own Promotional Banner if configured by Admin */}
+                    {b.bannerUrl && (
+                      <div className="h-32 rounded-xl overflow-hidden border border-gray-200 bg-gray-100">
+                        <ResolvedImage
+                          url={b.bannerUrl}
+                          mediaId={b.bannerMediaId}
+                          alt={b.name}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-9 h-9 rounded-xl bg-violet-50 border border-violet-100 text-violet-600 flex items-center justify-center overflow-hidden shrink-0 p-1">
@@ -442,13 +455,24 @@ export const HomePage: React.FC<HomePageProps> = ({
                                 {b.className}
                               </span>
                             )}
+                            {typeof b.feeOverride === 'number' && b.feeOverride > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[10px] font-mono font-bold text-emerald-700">
+                                ₹{b.feeOverride.toLocaleString('en-IN')}
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-gray-500 truncate">
                             {b.name}
-                            {b.courseName ? ` · ${b.courseName}` : ''} ·{' '}
+                            {b.courseName ? ` · ${b.courseName}` : ''}
+                            {b.teacherName ? ` · ${b.teacherName}` : ''} ·{' '}
                             {formatScheduledDaysSummary(b.scheduledDays)}
                             {b.capacity ? ` · ${b.capacity} seats` : ''}
                           </p>
+                          {b.description && (
+                            <p className="text-[11px] text-gray-600 mt-1 line-clamp-2">
+                              {b.description}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <button

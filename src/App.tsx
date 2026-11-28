@@ -21,12 +21,12 @@ import {
 } from './config/defaults';
 import { auth, isFirebaseConfigured } from './lib/firebase';
 import {
-  checkIsUserAdmin,
   fetchPublicInstituteData,
   PublicInstituteData,
+  resolveUserRole,
 } from './lib/firestoreService';
 import { resolveMediaSource } from './lib/media';
-import { PublicView } from './types';
+import { PublicView, TeacherRecord, UserAccessRole } from './types';
 
 export default function App() {
   // Always show cinematic intro screen on every initial open or page refresh
@@ -46,10 +46,11 @@ export default function App() {
     teacherBanners: [],
   });
 
-  // Admin auth state
+  // Admin / Teacher auth state
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [isAuthorizedAdmin, setIsAuthorizedAdmin] = useState(false);
+  const [userRole, setUserRole] = useState<UserAccessRole>('none');
+  const [teacherProfile, setTeacherProfile] = useState<TeacherRecord | undefined>(undefined);
 
   const loadPublicData = useCallback(async () => {
     if (!isFirebaseConfigured) return;
@@ -110,10 +111,12 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
-        const ok = await checkIsUserAdmin(nextUser.uid, nextUser.email, nextUser.emailVerified);
-        setIsAuthorizedAdmin(ok);
+        const resolved = await resolveUserRole(nextUser.uid, nextUser.email, nextUser.emailVerified);
+        setUserRole(resolved.role);
+        setTeacherProfile(resolved.teacher);
       } else {
-        setIsAuthorizedAdmin(false);
+        setUserRole('none');
+        setTeacherProfile(undefined);
       }
       setAuthReady(true);
     });
@@ -164,9 +167,11 @@ export default function App() {
         <IntroScreen settings={publicData.settings} onComplete={() => setShowIntro(false)} />
       )}
 
-      {view === 'admin' && authReady && user && isAuthorizedAdmin ? (
+      {view === 'admin' && authReady && user && (userRole === 'admin' || userRole === 'teacher') ? (
         <AdminDashboard
           user={user}
+          userRole={userRole}
+          teacherProfile={teacherProfile}
           onNavigatePublic={(v) => handleNavigate(v)}
           onPublicDataChanged={() => void loadPublicData()}
         />
@@ -224,7 +229,7 @@ export default function App() {
                 settings={publicData.settings}
                 user={user}
                 authReady={authReady}
-                isAuthorizedAdmin={isAuthorizedAdmin}
+                isAuthorizedAdmin={userRole === 'admin' || userRole === 'teacher'}
                 onNavigate={handleNavigate}
               />
             )}

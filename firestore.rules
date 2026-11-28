@@ -27,7 +27,7 @@ service cloud.firestore {
     }
 
     function isVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email is string;
     }
 
     function isBootstrappedOwner() {
@@ -37,6 +37,32 @@ service cloud.firestore {
     function isAdmin() {
       return isBootstrappedOwner()
         || (isVerifiedEmail() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function teacherEmailDocId() {
+      return 't_' + request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isTeacher() {
+      return isVerifiedEmail() && (
+        (exists(/databases/$(database)/documents/teachers/$(request.auth.uid))
+          && get(/databases/$(database)/documents/teachers/$(request.auth.uid)).data.active == true)
+        || (exists(/databases/$(database)/documents/teachers/$(teacherEmailDocId()))
+          && get(/databases/$(database)/documents/teachers/$(teacherEmailDocId())).data.active == true)
+      );
+    }
+
+    function isTeacherAssignedToBatch(batchId) {
+      return isValidId(batchId)
+        && exists(/databases/$(database)/documents/batches/$(batchId))
+        && (
+          ('teacherEmail' in get(/databases/$(database)/documents/batches/$(batchId)).data
+            && get(/databases/$(database)/documents/batches/$(batchId)).data.teacherEmail == request.auth.token.email.lower())
+          || (exists(/databases/$(database)/documents/teachers/$(request.auth.uid))
+            && batchId in get(/databases/$(database)/documents/teachers/$(request.auth.uid)).data.assignedBatchIds)
+          || (exists(/databases/$(database)/documents/teachers/$(teacherEmailDocId()))
+            && batchId in get(/databases/$(database)/documents/teachers/$(teacherEmailDocId())).data.assignedBatchIds)
+        );
     }
 
     function isValidString(val, minLen, maxLen) {
@@ -236,6 +262,8 @@ service cloud.firestore {
       return data.keys().hasAll(['name', 'timing', 'active', 'order', 'updatedAt'])
         && data.keys().hasOnly([
           'name', 'timing', 'className', 'courseName', 'capacity', 'feeOverride',
+          'teacherName', 'teacherEmail', 'teacherId', 'description',
+          'bannerUrl', 'bannerMediaId', 'archived',
           'scheduledDays', 'scheduleStartDate',
           'instagramUrl', 'telegramUrl', 'whatsappUrl', 'socialLinksActive',
           'logoUrl', 'logoMediaId',
@@ -247,6 +275,13 @@ service cloud.firestore {
         && isOptionalString(data, 'courseName', 100)
         && (!('capacity' in data) || isNonNegNumber(data.capacity, 5000))
         && (!('feeOverride' in data) || data.feeOverride == null || isNonNegNumber(data.feeOverride, 500000))
+        && isOptionalString(data, 'teacherName', 120)
+        && isOptionalString(data, 'teacherEmail', 200)
+        && isOptionalString(data, 'teacherId', 128)
+        && isOptionalString(data, 'description', 600)
+        && isOptionalString(data, 'bannerUrl', 2000)
+        && isOptionalString(data, 'bannerMediaId', 128)
+        && (!('archived' in data) || data.archived is bool)
         && (!('scheduledDays' in data) || isValidWeekdayList(data.scheduledDays))
         && (!('scheduleStartDate' in data) || data.scheduleStartDate == '' || isValidDateString(data.scheduleStartDate))
         && isOptionalHttpsUrl(data, 'instagramUrl', 400)
@@ -288,15 +323,24 @@ service cloud.firestore {
 
     function isValidPayment(data) {
       return data.keys().hasAll(['receiptNumber', 'studentName', 'amount', 'method', 'recordedBy', 'paidAt'])
-        && data.keys().hasOnly(['receiptNumber', 'studentId', 'applicationId', 'studentName', 'course', 'batch', 'amount', 'method', 'referenceNo', 'notes', 'recordedBy', 'paidAt'])
+        && data.keys().hasOnly([
+          'receiptNumber', 'studentId', 'applicationId', 'studentName', 'studentClass',
+          'course', 'batch', 'amount', 'previousPaid', 'updatedPaid', 'remainingBalance',
+          'paymentDate', 'method', 'referenceNo', 'notes', 'recordedBy', 'paidAt'
+        ])
         && isValidString(data.receiptNumber, 4, 48)
         && isOptionalString(data, 'studentId', 64)
         && isOptionalString(data, 'applicationId', 128)
         && isValidString(data.studentName, 2, 120)
+        && isOptionalString(data, 'studentClass', 40)
         && isOptionalString(data, 'course', 100)
         && isOptionalString(data, 'batch', 80)
         && isNonNegNumber(data.amount, 500000) && data.amount > 0
-        && (data.method in ['Cash', 'UPI', 'Bank Transfer', 'Card', 'Cheque'])
+        && (!('previousPaid' in data) || isNonNegNumber(data.previousPaid, 500000))
+        && (!('updatedPaid' in data) || isNonNegNumber(data.updatedPaid, 500000))
+        && (!('remainingBalance' in data) || isNonNegNumber(data.remainingBalance, 500000))
+        && (!('paymentDate' in data) || data.paymentDate == '' || isValidDateString(data.paymentDate))
+        && (data.method in ['Cash', 'UPI', 'Bank Transfer', 'Card', 'Cheque', 'Other'])
         && isOptionalString(data, 'referenceNo', 100)
         && isOptionalString(data, 'notes', 300)
         && isValidString(data.recordedBy, 2, 200)
@@ -607,6 +651,70 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidTeacher(data) {
+      return data.keys().hasAll(['name', 'email', 'assignedBatchIds', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'phone', 'specialization',
+          'assignedBatchIds', 'canCollectFees', 'active', 'createdAt', 'updatedAt'
+        ])
+        && isOptionalString(data, 'uid', 128)
+        && isValidString(data.name, 2, 120)
+        && isValidString(data.email, 3, 200)
+        && isOptionalString(data, 'phone', 15)
+        && isOptionalString(data, 'specialization', 120)
+        && data.assignedBatchIds is list
+        && data.assignedBatchIds.size() <= 50
+        && (data.assignedBatchIds.size() == 0 || isValidId(data.assignedBatchIds[0]))
+        && (data.assignedBatchIds.size() == 0 || isValidId(data.assignedBatchIds[data.assignedBatchIds.size() - 1]))
+        && (!('canCollectFees' in data) || data.canCollectFees is bool)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherBanner(data) {
+      return data.keys().hasAll([
+          'teacherEmail', 'title', 'className', 'batchName', 'status', 'active', 'order', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'teacherEmail', 'title', 'description', 'className', 'batchId', 'batchName', 'batchTiming',
+          'whatsappUrl', 'telegramUrl', 'imageUrl', 'mediaId', 'status', 'active', 'order', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.teacherEmail, 3, 200)
+        && isValidString(data.title, 2, 140)
+        && isOptionalString(data, 'description', 500)
+        && isValidString(data.className, 2, 60)
+        && isOptionalString(data, 'batchId', 100)
+        && isValidString(data.batchName, 1, 100)
+        && isOptionalString(data, 'batchTiming', 80)
+        && isOptionalHttpsUrl(data, 'whatsappUrl', 400)
+        && isOptionalHttpsUrl(data, 'telegramUrl', 400)
+        && isOptionalString(data, 'imageUrl', 2000)
+        && isOptionalString(data, 'mediaId', 128)
+        && (data.status in ['pending', 'approved', 'rejected'])
+        && data.active is bool
+        && isNonNegNumber(data.order, 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFeeAuditLog(data) {
+      return data.keys().hasAll([
+          'logId', 'studentId', 'studentName', 'previousFee', 'newFee', 'reason', 'modifiedBy', 'modifiedAt'
+        ])
+        && data.keys().hasOnly([
+          'logId', 'studentId', 'studentName', 'previousFee', 'newFee', 'reason', 'modifiedBy', 'modifiedAt'
+        ])
+        && isValidString(data.logId, 4, 128) && data.logId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidString(data.studentId, 4, 64)
+        && isValidString(data.studentName, 2, 120)
+        && isNonNegNumber(data.previousFee, 500000)
+        && isNonNegNumber(data.newFee, 500000)
+        && isValidString(data.reason, 3, 300)
+        && isValidString(data.modifiedBy, 2, 200)
+        && data.modifiedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -780,7 +888,7 @@ service cloud.firestore {
     match /publicMedia/{mediaId} {
       allow get: if isValidId(mediaId);
       allow list: if isAdmin();
-      allow create: if isValidId(mediaId) && isValidMediaBlob(incoming()) && incoming().createdAt == request.time && isAdmin();
+      allow create: if isValidId(mediaId) && isValidMediaBlob(incoming()) && incoming().createdAt == request.time && (isAdmin() || isTeacher());
       allow update: if false;
       allow delete: if isValidId(mediaId) && isAdmin();
     }
@@ -941,6 +1049,92 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isAdmin();
       allow delete: if isValidId(lookupKey) && isAdmin();
+    }
+
+    match /teachers/{teacherId} {
+      allow get: if isValidId(teacherId)
+        && (
+          isAdmin()
+          || (isVerifiedEmail() && (
+            request.auth.uid == teacherId
+            || teacherEmailDocId() == teacherId
+            || (resource != null && resource.data.email == request.auth.token.email.lower())
+          ))
+        );
+      allow list: if (isVerifiedEmail() && resource.data.email == request.auth.token.email.lower()) || isAdmin();
+      allow create: if isValidId(teacherId)
+        && isValidTeacher(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(teacherId)
+        && isValidTeacher(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow delete: if isValidId(teacherId) && isAdmin();
+    }
+
+    match /teacherBanners/{bannerId} {
+      allow get: if isValidId(bannerId)
+        && (
+          (resource != null && resource.data.status == 'approved' && resource.data.active == true)
+          || isAdmin()
+          || (isVerifiedEmail() && resource != null && resource.data.teacherEmail == request.auth.token.email.lower())
+        );
+      allow list: if (resource.data.status == 'approved' && resource.data.active == true)
+        || (isVerifiedEmail() && resource.data.teacherEmail == request.auth.token.email.lower())
+        || isAdmin();
+      allow create: if isValidId(bannerId)
+        && isValidTeacherBanner(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isTeacher()
+            && incoming().teacherEmail == request.auth.token.email.lower()
+            && incoming().status == 'pending'
+            && ('batchId' in incoming())
+            && isTeacherAssignedToBatch(incoming().batchId)
+          )
+        );
+      allow update: if isValidId(bannerId)
+        && isValidTeacherBanner(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isTeacher()
+            && existing().teacherEmail == request.auth.token.email.lower()
+            && incoming().teacherEmail == existing().teacherEmail
+            && incoming().status == 'pending'
+            && ('batchId' in incoming())
+            && isTeacherAssignedToBatch(incoming().batchId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'className', 'batchId', 'batchName', 'batchTiming',
+              'whatsappUrl', 'telegramUrl', 'imageUrl', 'mediaId', 'status', 'active', 'order', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(bannerId)
+        && (
+          isAdmin()
+          || (isTeacher() && existing().teacherEmail == request.auth.token.email.lower())
+        );
+    }
+
+    match /feeAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isValidFeeAuditLog(incoming())
+        && incoming().logId == logId
+        && incoming().modifiedAt == request.time
+        && exists(/databases/$(database)/documents/students/$(incoming().studentId))
+        && isAdmin();
+      allow update, delete: if false;
     }
   }
 }

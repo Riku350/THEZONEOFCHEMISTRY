@@ -206,6 +206,13 @@
         "courseName": { "type": "string", "maxLength": 100 },
         "capacity": { "type": "number" },
         "feeOverride": { "type": "number" },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "teacherEmail": { "type": "string", "maxLength": 200 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 600 },
+        "bannerUrl": { "type": "string", "maxLength": 2000 },
+        "bannerMediaId": { "type": "string", "maxLength": 128 },
+        "archived": { "type": "boolean" },
         "scheduledDays": { "type": "array", "description": "Bounded weekday list (0=Sun..6=Sat, max 7) when this batch holds classes." },
         "scheduleStartDate": { "type": "string", "maxLength": 10, "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2})?$" },
         "instagramUrl": { "type": "string", "maxLength": 400 },
@@ -261,10 +268,15 @@
         "studentId": { "type": "string", "maxLength": 64 },
         "applicationId": { "type": "string", "maxLength": 128 },
         "studentName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "studentClass": { "type": "string", "maxLength": 40 },
         "course": { "type": "string", "maxLength": 100 },
         "batch": { "type": "string", "maxLength": 80 },
         "amount": { "type": "number" },
-        "method": { "type": "string", "enum": ["Cash", "UPI", "Bank Transfer", "Card", "Cheque"] },
+        "previousPaid": { "type": "number" },
+        "updatedPaid": { "type": "number" },
+        "remainingBalance": { "type": "number" },
+        "paymentDate": { "type": "string", "maxLength": 10, "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2})?$" },
+        "method": { "type": "string", "enum": ["Cash", "UPI", "Bank Transfer", "Card", "Cheque", "Other"] },
         "referenceNo": { "type": "string", "maxLength": 100 },
         "notes": { "type": "string", "maxLength": 300 },
         "recordedBy": { "type": "string", "maxLength": 200 },
@@ -561,6 +573,64 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["lookupType", "entries", "updatedAt"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Authorized institute teacher record with strictly assigned batch IDs for scoped portal access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 15 },
+        "specialization": { "type": "string", "maxLength": 120 },
+        "assignedBatchIds": { "type": "array", "description": "Bounded list (max 50) of batch document IDs assigned to this teacher." },
+        "canCollectFees": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "email", "assignedBatchIds", "active", "createdAt", "updatedAt"]
+    },
+    "TeacherBanner": {
+      "title": "TeacherBanner",
+      "description": "Batch-specific promotional banner uploaded by a teacher and subject to admin approval before public display.",
+      "type": "object",
+      "properties": {
+        "teacherEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 500 },
+        "className": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "batchId": { "type": "string", "maxLength": 100 },
+        "batchName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "batchTiming": { "type": "string", "maxLength": 80 },
+        "whatsappUrl": { "type": "string", "maxLength": 400 },
+        "telegramUrl": { "type": "string", "maxLength": 400 },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "mediaId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "active": { "type": "boolean" },
+        "order": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherEmail", "title", "className", "batchName", "status", "active", "order", "createdAt", "updatedAt"]
+    },
+    "FeeAuditLog": {
+      "title": "FeeAuditLog",
+      "description": "Immutable audit log recording individual student fee overrides performed by admins.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "studentName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "previousFee": { "type": "number" },
+        "newFee": { "type": "number" },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "modifiedBy": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "modifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "studentId", "studentName", "previousFee", "newFee", "reason", "modifiedBy", "modifiedAt"]
     }
   },
   "firestore": {
@@ -655,6 +725,18 @@
     "/attendanceLookupIndex/{lookupKey}": {
       "schema": { "$ref": "#/entities/AttendanceLookupIndex" },
       "description": "Privacy-minimized SHA-256 lookup index of approved and active students only for direct no-OTP attendance tracking."
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/Teacher" },
+      "description": "Authorized institute teacher accounts and assigned batch mappings."
+    },
+    "/teacherBanners/{bannerId}": {
+      "schema": { "$ref": "#/entities/TeacherBanner" },
+      "description": "Batch-specific teacher banners with admin approval workflow."
+    },
+    "/feeAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/FeeAuditLog" },
+      "description": "Immutable audit log of individual student fee overrides."
     }
   }
 }

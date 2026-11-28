@@ -167,7 +167,7 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
             <ShieldCheck className="w-4 h-4" />
           </div>
         </div>
-        <h1 className="font-display text-xl font-bold text-gray-900">Admin Login</h1>
+        <h1 className="font-display text-xl font-bold text-gray-900">Admin &amp; Teacher Login</h1>
         <p className="mt-1 text-xs text-gray-500">
           {settings.instituteName} · {settings.teacherName}
         </p>

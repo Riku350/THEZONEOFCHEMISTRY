@@ -744,11 +744,17 @@ export const AdmissionForm: React.FC<AdmissionFormProps> = ({
                 onChange={(e) => setBatch(e.target.value)}
                 className={INPUT_CLASS}
               >
-                {batches.map((b) => (
-                  <option key={b.id} value={b.timing}>
-                    {b.timing} ({b.name})
-                  </option>
-                ))}
+                {batches
+                  .filter((b) => b.active && !b.archived)
+                  .map((b) => (
+                    <option key={b.id} value={b.timing}>
+                      {b.className ? `[${b.className}] ` : ''}
+                      {b.timing} — {b.name}
+                      {typeof b.feeOverride === 'number' && b.feeOverride > 0
+                        ? ` (₹${b.feeOverride.toLocaleString('en-IN')})`
+                        : ''}
+                    </option>
+                  ))}
               </select>
             </div>
           </div>

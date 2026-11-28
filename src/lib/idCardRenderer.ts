@@ -1101,7 +1101,11 @@ export async function downloadPaymentReceiptPdf(
   pdf.setLineWidth(0.6);
   pdf.roundedRect(10, 10, pageWidth - 20, pageHeight - 20, 3, 3, 'S');
 
-  const dateStr = payment.paidAt?.toDate
+  const dateStr = payment.paymentDate
+    ? `${payment.paymentDate} (${
+        payment.paidAt?.toDate ? payment.paidAt.toDate().toLocaleTimeString('en-IN') : new Date().toLocaleTimeString('en-IN')
+      })`
+    : payment.paidAt?.toDate
     ? payment.paidAt.toDate().toLocaleString('en-IN')
     : new Date().toLocaleString('en-IN');
 
@@ -1126,10 +1130,10 @@ export async function downloadPaymentReceiptPdf(
   pdf.text('OFFICIAL FEE PAYMENT RECEIPT', 18, 62);
 
   pdf.setFont('helvetica', 'normal');
-  pdf.setFontSize(10);
+  pdf.setFontSize(9.5);
   pdf.setTextColor(75, 85, 99);
   pdf.text(`Receipt No: ${payment.receiptNumber}`, 18, 71);
-  pdf.text(`Date & Time: ${dateStr}`, 125, 71);
+  pdf.text(`Date: ${dateStr}`, pageWidth - 18, 71, { align: 'right' });
 
   pdf.setDrawColor(229, 231, 235);
   pdf.line(18, 76, pageWidth - 18, 76);
@@ -1137,6 +1141,7 @@ export async function downloadPaymentReceiptPdf(
   const rows: [string, string][] = [
     ['Student Name', payment.studentName],
     ['Student / Application ID', payment.studentId || payment.applicationId || '—'],
+    ...(payment.studentClass ? [['Class', payment.studentClass] as [string, string]] : []),
     ['Course', payment.course || '—'],
     ['Batch Timing', payment.batch || '—'],
     ['Payment Mode', payment.method],
@@ -1145,40 +1150,67 @@ export async function downloadPaymentReceiptPdf(
     ['Remarks', payment.notes || '—'],
   ];
 
-  let y = 88;
+  let y = 86;
   rows.forEach(([label, value]) => {
     pdf.setFont('helvetica', 'bold');
     pdf.setTextColor(107, 114, 128);
     pdf.text(label, 18, y);
     pdf.setFont('helvetica', 'normal');
     pdf.setTextColor(17, 24, 39);
-    pdf.text(String(value), 82, y);
-    y += 9;
+    pdf.text(String(value).slice(0, 68), 82, y);
+    y += 8.5;
   });
 
-  y += 6;
+  const resolvedPaid = typeof totalPaid === 'number' ? totalPaid : payment.updatedPaid;
+  const resolvedPrev =
+    typeof payment.previousPaid === 'number'
+      ? payment.previousPaid
+      : typeof resolvedPaid === 'number'
+      ? Math.max(0, resolvedPaid - payment.amount)
+      : undefined;
+  const resolvedBalance =
+    typeof totalFee === 'number' && typeof resolvedPaid === 'number'
+      ? Math.max(0, totalFee - resolvedPaid)
+      : payment.remainingBalance;
+
+  y += 5;
   pdf.setFillColor(245, 243, 255);
-  pdf.roundedRect(18, y, pageWidth - 36, 32, 3, 3, 'F');
+  pdf.roundedRect(18, y, pageWidth - 36, 40, 3, 3, 'F');
+  pdf.setDrawColor(221, 214, 254);
+  pdf.roundedRect(18, y, pageWidth - 36, 40, 3, 3, 'S');
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(11);
   pdf.setTextColor(17, 24, 39);
-  pdf.text('Amount Received (INR):', 24, y + 12);
+  pdf.text('Amount Paid Now (INR):', 24, y + 12);
   pdf.setFontSize(15);
   pdf.setTextColor(109, 40, 217);
   pdf.text(`Rs. ${payment.amount.toLocaleString('en-IN')}/-`, pageWidth - 24, y + 12, { align: 'right' });
 
-  if (typeof totalFee === 'number' && typeof totalPaid === 'number') {
-    const balance = Math.max(0, totalFee - totalPaid);
-    pdf.setFontSize(9.5);
-    pdf.setTextColor(75, 85, 99);
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(9);
+  pdf.setTextColor(75, 85, 99);
+  if (typeof resolvedPrev === 'number' && typeof resolvedPaid === 'number') {
     pdf.text(
-      `Total Course Fee: Rs. ${totalFee.toLocaleString('en-IN')}   |   Total Paid: Rs. ${totalPaid.toLocaleString('en-IN')}   |   Balance Due: Rs. ${balance.toLocaleString('en-IN')}`,
+      `Previous Paid: Rs. ${resolvedPrev.toLocaleString('en-IN')}   |   Updated Total Paid: Rs. ${resolvedPaid.toLocaleString('en-IN')}`,
       24,
-      y + 24
+      y + 23
     );
   }
+  if (typeof totalFee === 'number' && typeof resolvedBalance === 'number') {
+    pdf.setFont('helvetica', 'bold');
+    pdf.setTextColor(resolvedBalance > 0 ? 180 : 5, resolvedBalance > 0 ? 83 : 150, resolvedBalance > 0 ? 9 : 105);
+    pdf.text(
+      `Total Course Fee: Rs. ${totalFee.toLocaleString('en-IN')}   |   Remaining Balance: Rs. ${resolvedBalance.toLocaleString('en-IN')}`,
+      24,
+      y + 33
+    );
+  } else if (typeof resolvedBalance === 'number') {
+    pdf.setFont('helvetica', 'bold');
+    pdf.setTextColor(resolvedBalance > 0 ? 180 : 5, resolvedBalance > 0 ? 83 : 150, resolvedBalance > 0 ? 9 : 105);
+    pdf.text(`Remaining Balance: Rs. ${resolvedBalance.toLocaleString('en-IN')}`, 24, y + 33);
+  }
 
-  const sigY = y + 54;
+  const sigY = y + 60;
   pdf.setDrawColor(209, 213, 219);
   pdf.line(pageWidth - 75, sigY, pageWidth - 18, sigY);
   pdf.setFont('helvetica', 'bold');

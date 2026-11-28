@@ -37,6 +37,7 @@ import {
   BannerItem,
   BatchItem,
   CourseItem,
+  FeeAuditLog,
   FeeRule,
   GalleryItem,
   Gender,
@@ -55,9 +56,11 @@ import {
   StudentRecord,
   StudentStream,
   TeacherBannerItem,
+  TeacherRecord,
   StudentTrackingProfile,
   TrackingIndexDoc,
   TrackingIndexEntry,
+  UserAccessRole,
 } from '../types';
 import {
   buildAttendanceDocId,
@@ -270,8 +273,10 @@ export function calculateEffectiveFee(
   );
   if (exactBatchOnly) return exactBatchOnly.amount;
 
-  // 2. Batch override if configured
-  const matchedBatch = batches.find((b) => b.timing === batch || b.name === batch);
+  // 2. Batch fee override if configured (match by id, timing, or name)
+  const matchedBatch = batches.find(
+    (b) => b.id === batch || b.timing === batch || b.name === batch
+  );
   if (matchedBatch && typeof matchedBatch.feeOverride === 'number' && matchedBatch.feeOverride > 0) {
     return matchedBatch.feeOverride;
   }
@@ -340,6 +345,7 @@ export async function fetchPublicInstituteData(): Promise<PublicInstituteData> {
       batchesSnap && !batchesSnap.empty
         ? batchesSnap.docs
             .map((d) => ({ id: d.id, ...d.data() }) as BatchItem)
+            .filter((b) => !b.archived)
             .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
         : DEFAULT_BATCHES;
 
@@ -1029,6 +1035,67 @@ export async function checkIsUserAdmin(uid: string, email: string | null, emailV
   }
 }
 
+export async function resolveUserRole(
+  uid: string,
+  email: string | null,
+  emailVerified: boolean
+): Promise<{ role: UserAccessRole; teacher?: TeacherRecord }> {
+  if (!emailVerified) return { role: 'none' };
+
+  const isAdmin = await checkIsUserAdmin(uid, email, emailVerified);
+  if (isAdmin) {
+    return { role: 'admin' };
+  }
+
+  // Check teacher profile keyed by Firebase Auth UID first
+  try {
+    const directSnap = await getDoc(doc(db, 'teachers', uid));
+    if (directSnap.exists()) {
+      const data = { id: directSnap.id, ...directSnap.data() } as TeacherRecord;
+      if (data.active) {
+        return { role: 'teacher', teacher: data };
+      }
+    }
+  } catch {
+    // Fall through to deterministic email key lookup
+  }
+
+  if (email) {
+    const cleanEmail = email.trim().toLowerCase();
+    const emailDocId = `t_${cleanEmail.replace(/[^a-z0-9]/g, '_').slice(0, 100)}`;
+    try {
+      const emailSnap = await getDoc(doc(db, 'teachers', emailDocId));
+      if (emailSnap.exists()) {
+        const data = { id: emailSnap.id, ...emailSnap.data() } as TeacherRecord;
+        if (data.active) {
+          return { role: 'teacher', teacher: data };
+        }
+      }
+    } catch {
+      // Fall through to email query lookup
+    }
+
+    try {
+      const q = query(
+        collection(db, 'teachers'),
+        where('email', '==', cleanEmail),
+        where('active', '==', true),
+        limit(1)
+      );
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        const d = snap.docs[0];
+        const data = { id: d.id, ...d.data() } as TeacherRecord;
+        return { role: 'teacher', teacher: data };
+      }
+    } catch {
+      // Unauthorized or no teacher record
+    }
+  }
+
+  return { role: 'none' };
+}
+
 export async function initializeDefaultCatalogInFirestore(): Promise<void> {
   try {
     const batch = writeBatch(db);
@@ -1617,98 +1684,196 @@ export async function recordVerifiedPayment(params: {
   application?: AdmissionApplication;
   amount: number;
   method: PaymentMethod;
+  paymentDate?: string;
   referenceNo?: string;
   notes?: string;
   adminEmail: string;
+  receiptNumber?: string;
 }): Promise<PaymentRecord> {
-  const receiptNumber = generateReceiptNumber();
-  const amount = Math.round(params.amount);
-  if (amount <= 0) throw new Error('Payment amount must be greater than ₹0.');
+  const receiptNumber = sanitizeId(params.receiptNumber || generateReceiptNumber());
+  const amount = Math.round(Number(params.amount));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Payment amount must be greater than ₹0.');
+  }
 
-  const now = serverTimestamp();
+  const cleanPaymentDate =
+    params.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(params.paymentDate.trim())
+      ? params.paymentDate.trim()
+      : getSyncedServerIstNow().date;
+
   const targetName = params.student?.studentName || params.application?.studentName || 'Student';
+  const targetClass = params.student?.studentClass || params.application?.studentClass || '';
   const targetCourse = params.student?.course || params.application?.course || '';
   const targetBatch = params.student?.batch || params.application?.batch || '';
   const targetStudentId = params.student?.studentId || params.application?.studentId || '';
   const targetAppId = params.student?.applicationId || params.application?.id || '';
 
-  const paymentPayload = {
-    receiptNumber,
-    studentId: targetStudentId,
-    applicationId: targetAppId,
-    studentName: targetName,
-    course: targetCourse,
-    batch: targetBatch,
-    amount,
-    method: params.method,
-    referenceNo: (params.referenceNo || '').trim().slice(0, 100),
-    notes: (params.notes || '').trim().slice(0, 300),
-    recordedBy: params.adminEmail,
-    paidAt: now,
-  };
+  let finalFee = params.student?.feeAmount ?? params.application?.feeAmount ?? 0;
+  let finalPreviousPaid = params.student?.paidAmount ?? params.application?.paidAmount ?? 0;
+  let finalNextPaid = finalPreviousPaid + amount;
+  let finalRemaining = Math.max(0, finalFee - finalNextPaid);
+  let finalStatus: PaymentStatus = computePaymentStatus(finalFee, finalNextPaid);
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'payments', receiptNumber), paymentPayload);
-
-    if (params.student) {
-      const nextPaid = params.student.paidAmount + amount;
-      const nextStatus = computePaymentStatus(params.student.feeAmount, nextPaid);
-      batch.update(doc(db, 'students', params.student.studentId), {
-        paidAmount: nextPaid,
-        paymentStatus: nextStatus,
-        updatedAt: now,
-      });
-
-      // Also sync linked application if present
-      if (params.student.applicationId) {
-        const appRef = doc(db, 'applications', params.student.applicationId);
-        const appSnap = await getDoc(appRef);
-        if (appSnap.exists()) {
-          batch.update(appRef, {
-            paidAmount: nextPaid,
-            paymentStatus: nextStatus,
-            updatedAt: now,
-          });
-          const tk = appSnap.data().trackingKey;
-          if (tk) {
-            const stRef = doc(db, 'applicationStatus', tk);
-            const stSnap = await getDoc(stRef);
-            if (stSnap.exists()) {
-              batch.update(stRef, {
-                paidAmount: nextPaid,
-                paymentStatus: nextStatus,
-                updatedAt: now,
-              });
-            }
-          }
-        }
+    await runTransaction(db, async (tx) => {
+      const paymentRef = doc(db, 'payments', receiptNumber);
+      const existingPayment = await tx.get(paymentRef);
+      if (existingPayment.exists()) {
+        throw new Error('Duplicate payment submission detected. This receipt number already exists.');
       }
-    } else if (params.application) {
-      const nextPaid = params.application.paidAmount + amount;
-      const nextStatus = computePaymentStatus(params.application.feeAmount, nextPaid);
-      batch.update(doc(db, 'applications', params.application.id), {
-        paidAmount: nextPaid,
-        paymentStatus: nextStatus,
-        updatedAt: now,
-      });
-      const stRef = doc(db, 'applicationStatus', params.application.trackingKey);
-      const stSnap = await getDoc(stRef);
-      if (stSnap.exists()) {
-        batch.update(stRef, {
+
+      const now = serverTimestamp();
+
+      if (params.student) {
+        const studentRef = doc(db, 'students', params.student.studentId);
+        const studentSnap = await tx.get(studentRef);
+        if (!studentSnap.exists()) {
+          throw new Error('Student record not found in database.');
+        }
+        const liveStudent = studentSnap.data() as StudentRecord;
+        const liveFee = Number(liveStudent.feeAmount) || 0;
+        const livePaid = Number(liveStudent.paidAmount) || 0;
+        const liveRemaining = Math.max(0, liveFee - livePaid);
+
+        if (liveFee > 0 && amount > liveRemaining) {
+          throw new Error(
+            `Payment of ₹${amount.toLocaleString('en-IN')} exceeds remaining balance of ₹${liveRemaining.toLocaleString('en-IN')}.`
+          );
+        }
+
+        const nextPaid = livePaid + amount;
+        const nextStatus = computePaymentStatus(liveFee, nextPaid);
+        const nextRemaining = Math.max(0, liveFee - nextPaid);
+
+        // Read linked application & status before any writes
+        let appRef = liveStudent.applicationId
+          ? doc(db, 'applications', liveStudent.applicationId)
+          : null;
+        let appSnap = appRef ? await tx.get(appRef) : null;
+        let stRef =
+          appSnap && appSnap.exists() && appSnap.data().trackingKey
+            ? doc(db, 'applicationStatus', String(appSnap.data().trackingKey))
+            : null;
+        let stSnap = stRef ? await tx.get(stRef) : null;
+
+        finalFee = liveFee;
+        finalPreviousPaid = livePaid;
+        finalNextPaid = nextPaid;
+        finalRemaining = nextRemaining;
+        finalStatus = nextStatus;
+
+        tx.set(paymentRef, {
+          receiptNumber,
+          studentId: liveStudent.studentId,
+          applicationId: liveStudent.applicationId || '',
+          studentName: liveStudent.studentName,
+          studentClass: liveStudent.studentClass || targetClass,
+          course: liveStudent.course || targetCourse,
+          batch: liveStudent.batch || targetBatch,
+          amount,
+          previousPaid: livePaid,
+          updatedPaid: nextPaid,
+          remainingBalance: nextRemaining,
+          paymentDate: cleanPaymentDate,
+          method: params.method,
+          referenceNo: (params.referenceNo || '').trim().slice(0, 100),
+          notes: (params.notes || '').trim().slice(0, 300),
+          recordedBy: params.adminEmail,
+          paidAt: now,
+        });
+
+        tx.update(studentRef, {
           paidAmount: nextPaid,
           paymentStatus: nextStatus,
           updatedAt: now,
         });
-      }
-    }
 
-    await batch.commit();
+        if (appRef && appSnap && appSnap.exists()) {
+          tx.update(appRef, {
+            paidAmount: nextPaid,
+            paymentStatus: nextStatus,
+            updatedAt: now,
+          });
+          if (stRef && stSnap && stSnap.exists()) {
+            tx.update(stRef, {
+              paidAmount: nextPaid,
+              paymentStatus: nextStatus,
+              updatedAt: now,
+            });
+          }
+        }
+      } else if (params.application) {
+        const appRef = doc(db, 'applications', params.application.id);
+        const appSnap = await tx.get(appRef);
+        if (!appSnap.exists()) {
+          throw new Error('Application record not found in database.');
+        }
+        const liveApp = appSnap.data() as AdmissionApplication;
+        const liveFee = Number(liveApp.feeAmount) || 0;
+        const livePaid = Number(liveApp.paidAmount) || 0;
+        const liveRemaining = Math.max(0, liveFee - livePaid);
+
+        if (liveFee > 0 && amount > liveRemaining) {
+          throw new Error(
+            `Payment of ₹${amount.toLocaleString('en-IN')} exceeds remaining balance of ₹${liveRemaining.toLocaleString('en-IN')}.`
+          );
+        }
+
+        const nextPaid = livePaid + amount;
+        const nextStatus = computePaymentStatus(liveFee, nextPaid);
+        const nextRemaining = Math.max(0, liveFee - nextPaid);
+
+        const stRef = liveApp.trackingKey
+          ? doc(db, 'applicationStatus', liveApp.trackingKey)
+          : null;
+        const stSnap = stRef ? await tx.get(stRef) : null;
+
+        finalFee = liveFee;
+        finalPreviousPaid = livePaid;
+        finalNextPaid = nextPaid;
+        finalRemaining = nextRemaining;
+        finalStatus = nextStatus;
+
+        tx.set(paymentRef, {
+          receiptNumber,
+          studentId: liveApp.studentId || '',
+          applicationId: params.application.id,
+          studentName: liveApp.studentName,
+          studentClass: liveApp.studentClass || targetClass,
+          course: liveApp.course || targetCourse,
+          batch: liveApp.batch || targetBatch,
+          amount,
+          previousPaid: livePaid,
+          updatedPaid: nextPaid,
+          remainingBalance: nextRemaining,
+          paymentDate: cleanPaymentDate,
+          method: params.method,
+          referenceNo: (params.referenceNo || '').trim().slice(0, 100),
+          notes: (params.notes || '').trim().slice(0, 300),
+          recordedBy: params.adminEmail,
+          paidAt: now,
+        });
+
+        tx.update(appRef, {
+          paidAmount: nextPaid,
+          paymentStatus: nextStatus,
+          updatedAt: now,
+        });
+
+        if (stRef && stSnap && stSnap.exists()) {
+          tx.update(stRef, {
+            paidAmount: nextPaid,
+            paymentStatus: nextStatus,
+            updatedAt: now,
+          });
+        }
+      } else {
+        throw new Error('Either a student or an application must be selected to record a payment.');
+      }
+    });
 
     // Sync fee payment status to studentTrackingProfiles
     if (params.student) {
-      const nextPaid = params.student.paidAmount + amount;
-      const nextStatus = computePaymentStatus(params.student.feeAmount, nextPaid);
       await syncAdminTrackingRecords({
         applicationNumber: params.student.applicationNumber,
         studentId: params.student.studentId,
@@ -1722,9 +1887,9 @@ export async function recordVerifiedPayment(params: {
         status: 'approved',
         admissionStage: 'Student ID Generated',
         studentStatus: params.student.status,
-        feeAmount: params.student.feeAmount,
-        paidAmount: nextPaid,
-        paymentStatus: nextStatus,
+        feeAmount: finalFee,
+        paidAmount: finalNextPaid,
+        paymentStatus: finalStatus,
         securityCode: params.student.securityCode,
         qrToken: params.student.qrToken,
         photoUrl: params.student.photoUrl,
@@ -1732,8 +1897,6 @@ export async function recordVerifiedPayment(params: {
         submittedAt: params.student.approvedAt,
       }).catch((syncErr) => console.warn('Tracking sync after student payment warning:', syncErr));
     } else if (params.application) {
-      const nextPaid = params.application.paidAmount + amount;
-      const nextStatus = computePaymentStatus(params.application.feeAmount, nextPaid);
       await syncAdminTrackingRecords({
         applicationNumber: params.application.applicationNumber,
         studentId: params.application.studentId || '',
@@ -1746,9 +1909,9 @@ export async function recordVerifiedPayment(params: {
         academicSession: '2026–2027',
         status: params.application.status,
         admissionStage: deriveAdmissionStage(params.application.status, params.application.studentId),
-        feeAmount: params.application.feeAmount,
-        paidAmount: nextPaid,
-        paymentStatus: nextStatus,
+        feeAmount: finalFee,
+        paidAmount: finalNextPaid,
+        paymentStatus: finalStatus,
         photoUrl: params.application.photoUrl,
         photoMediaId: params.application.photoMediaId,
         remarks: params.application.remarks || '',
@@ -1758,11 +1921,144 @@ export async function recordVerifiedPayment(params: {
 
     return {
       id: receiptNumber,
-      ...paymentPayload,
+      receiptNumber,
+      studentId: targetStudentId,
+      applicationId: targetAppId,
+      studentName: targetName,
+      studentClass: targetClass,
+      course: targetCourse,
+      batch: targetBatch,
+      amount,
+      previousPaid: finalPreviousPaid,
+      updatedPaid: finalNextPaid,
+      remainingBalance: finalRemaining,
+      paymentDate: cleanPaymentDate,
+      method: params.method,
+      referenceNo: (params.referenceNo || '').trim().slice(0, 100),
+      notes: (params.notes || '').trim().slice(0, 300),
+      recordedBy: params.adminEmail,
       paidAt: { toDate: () => new Date() },
     };
   } catch (error) {
+    if (error instanceof Error && (error.message.includes('exceeds remaining balance') || error.message.includes('Duplicate payment'))) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.CREATE, `payments/${receiptNumber}`);
+  }
+}
+
+export async function overrideStudentFeeWithAudit(params: {
+  student: StudentRecord;
+  newFeeAmount: number;
+  reason: string;
+  adminEmail: string;
+}): Promise<void> {
+  const newFee = Math.round(Number(params.newFeeAmount));
+  const cleanReason = params.reason.trim().slice(0, 300);
+  if (!Number.isFinite(newFee) || newFee < 0 || newFee > 500000) {
+    throw new Error('Please enter a valid fee amount between ₹0 and ₹5,00,000.');
+  }
+  if (cleanReason.length < 3) {
+    throw new Error('Please provide a reason for overriding this student fee.');
+  }
+
+  const logId = sanitizeId(`feeaudit_${params.student.studentId}_${Date.now()}`);
+  let updatedPaid = params.student.paidAmount;
+  let updatedStatus: PaymentStatus = computePaymentStatus(newFee, updatedPaid);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const studentRef = doc(db, 'students', params.student.studentId);
+      const studentSnap = await tx.get(studentRef);
+      if (!studentSnap.exists()) {
+        throw new Error('Student record not found.');
+      }
+      const liveStudent = studentSnap.data() as StudentRecord;
+      const liveFee = Number(liveStudent.feeAmount) || 0;
+      const livePaid = Number(liveStudent.paidAmount) || 0;
+
+      if (newFee < livePaid) {
+        throw new Error(
+          `New fee (₹${newFee.toLocaleString('en-IN')}) cannot be lower than already paid amount (₹${livePaid.toLocaleString('en-IN')}).`
+        );
+      }
+
+      const nextStatus = computePaymentStatus(newFee, livePaid);
+      updatedPaid = livePaid;
+      updatedStatus = nextStatus;
+
+      const appRef = liveStudent.applicationId
+        ? doc(db, 'applications', liveStudent.applicationId)
+        : null;
+      const appSnap = appRef ? await tx.get(appRef) : null;
+      const stRef =
+        appSnap && appSnap.exists() && appSnap.data().trackingKey
+          ? doc(db, 'applicationStatus', String(appSnap.data().trackingKey))
+          : null;
+      const stSnap = stRef ? await tx.get(stRef) : null;
+
+      const now = serverTimestamp();
+
+      tx.update(studentRef, {
+        feeAmount: newFee,
+        paymentStatus: nextStatus,
+        updatedAt: now,
+      });
+
+      if (appRef && appSnap && appSnap.exists()) {
+        tx.update(appRef, {
+          feeAmount: newFee,
+          paymentStatus: nextStatus,
+          updatedAt: now,
+        });
+        if (stRef && stSnap && stSnap.exists()) {
+          tx.update(stRef, {
+            feeAmount: newFee,
+            paymentStatus: nextStatus,
+            updatedAt: now,
+          });
+        }
+      }
+
+      tx.set(doc(db, 'feeAuditLogs', logId), {
+        logId,
+        studentId: liveStudent.studentId,
+        studentName: liveStudent.studentName,
+        previousFee: liveFee,
+        newFee,
+        reason: cleanReason,
+        modifiedBy: params.adminEmail.trim().slice(0, 200),
+        modifiedAt: now,
+      });
+    });
+
+    await syncAdminTrackingRecords({
+      applicationNumber: params.student.applicationNumber,
+      studentId: params.student.studentId,
+      studentMobile: params.student.studentMobile,
+      studentName: params.student.studentName,
+      fatherName: params.student.fatherName,
+      studentClass: params.student.studentClass,
+      course: params.student.course,
+      batch: params.student.batch,
+      academicSession: params.student.academicSession,
+      status: 'approved',
+      admissionStage: 'Student ID Generated',
+      studentStatus: params.student.status,
+      feeAmount: newFee,
+      paidAmount: updatedPaid,
+      paymentStatus: updatedStatus,
+      securityCode: params.student.securityCode,
+      qrToken: params.student.qrToken,
+      photoUrl: params.student.photoUrl,
+      photoMediaId: params.student.photoMediaId,
+      submittedAt: params.student.approvedAt,
+    }).catch((err) => console.warn('Tracking sync after fee override warning:', err));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('cannot be lower than already paid')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `students/${params.student.studentId}`);
   }
 }
 
@@ -2046,8 +2342,10 @@ export async function saveTeacherBanner(
     telegramUrl?: string;
     active?: boolean;
     order?: number;
+    status?: 'pending' | 'approved' | 'rejected';
   },
-  imageFile?: File | null
+  imageFile?: File | null,
+  options?: { isAdminEdit?: boolean }
 ): Promise<void> {
   const id = sanitizeId(banner.id || `tbanner_${Date.now()}`);
   let imageUrl = '';
@@ -2064,6 +2362,10 @@ export async function saveTeacherBanner(
     const existing = await getDoc(docRef).catch(() => null);
     const existingData = existing?.exists() ? existing.data() : null;
 
+    const resolvedStatus: 'pending' | 'approved' | 'rejected' = options?.isAdminEdit
+      ? banner.status || (existingData?.status as 'pending' | 'approved' | 'rejected') || 'approved'
+      : 'pending';
+
     await setDoc(docRef, {
       teacherEmail: banner.teacherEmail.trim().toLowerCase().slice(0, 200),
       title: banner.title.trim().slice(0, 140),
@@ -2072,13 +2374,13 @@ export async function saveTeacherBanner(
       batchId: (banner.batchId || '').trim().slice(0, 100),
       batchName: (banner.batchName || '').trim().slice(0, 100),
       batchTiming: (banner.batchTiming || '').trim().slice(0, 80),
-      whatsappUrl: sanitizeBannerCtaTarget(banner.whatsappUrl),
-      telegramUrl: sanitizeBannerCtaTarget(banner.telegramUrl),
+      whatsappUrl: sanitizeHttpsUrl(banner.whatsappUrl),
+      telegramUrl: sanitizeHttpsUrl(banner.telegramUrl),
       imageUrl: imageUrl || existingData?.imageUrl || '',
       mediaId: mediaId || existingData?.mediaId || '',
-      status: existingData?.status === 'approved' ? 'approved' : 'pending',
+      status: resolvedStatus,
       active: banner.active !== false,
-      order: Number(banner.order) || 1,
+      order: Math.max(0, Math.min(1000, Number(banner.order) || 1)),
       createdAt: existingData?.createdAt || serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -2089,11 +2391,22 @@ export async function saveTeacherBanner(
 
 export async function setTeacherBannerStatus(
   id: string,
-  status: 'approved' | 'rejected'
+  status: 'approved' | 'rejected' | 'pending'
 ): Promise<void> {
   try {
     await updateDoc(doc(db, 'teacherBanners', id), {
       status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `teacherBanners/${id}`);
+  }
+}
+
+export async function toggleTeacherBannerActive(id: string, active: boolean): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'teacherBanners', id), {
+      active: Boolean(active),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -2151,6 +2464,10 @@ export async function uploadBatchLogo(file: File | Blob, fileName?: string): Pro
   return uploadMediaSmart(file, 'batch_logos', false, 512, true, fileName);
 }
 
+export async function uploadBatchBanner(file: File | Blob, fileName?: string): Promise<{ url: string; mediaId: string }> {
+  return uploadMediaSmart(file, 'batch_banners', false, 1400, false, fileName);
+}
+
 export async function uploadBrandingAsset(
   file: File | Blob,
   kind: 'main_logo' | 'app_logo' | 'favicon',
@@ -2162,7 +2479,7 @@ export async function uploadBrandingAsset(
 
 export async function saveBatch(
   batchItem: Omit<BatchItem, 'id' | 'updatedAt'> & { id?: string }
-): Promise<void> {
+): Promise<string> {
   const id = sanitizeId(batchItem.id || `batch_${Date.now()}`);
   const cleanScheduledDays =
     Array.isArray(batchItem.scheduledDays) && batchItem.scheduledDays.length > 0
@@ -2188,6 +2505,13 @@ export async function saveBatch(
         Number(batchItem.feeOverride) > 0
           ? Number(batchItem.feeOverride)
           : null,
+      teacherName: (batchItem.teacherName || '').trim().slice(0, 120),
+      teacherEmail: (batchItem.teacherEmail || '').trim().toLowerCase().slice(0, 200),
+      teacherId: (batchItem.teacherId || '').trim().slice(0, 128),
+      description: (batchItem.description || '').trim().slice(0, 600),
+      bannerUrl: (batchItem.bannerUrl || '').trim().slice(0, 2000),
+      bannerMediaId: (batchItem.bannerMediaId || '').trim().slice(0, 128),
+      archived: Boolean(batchItem.archived),
       scheduledDays: cleanScheduledDays,
       scheduleStartDate: cleanStartDate,
       instagramUrl: sanitizeHttpsUrl(batchItem.instagramUrl),
@@ -2196,12 +2520,75 @@ export async function saveBatch(
       socialLinksActive: batchItem.socialLinksActive !== false,
       logoUrl: (batchItem.logoUrl || '').trim().slice(0, 2000),
       logoMediaId: (batchItem.logoMediaId || '').trim().slice(0, 128),
-      active: Boolean(batchItem.active),
+      active: Boolean(batchItem.active) && !Boolean(batchItem.archived),
       order: Number(batchItem.order) || 1,
       updatedAt: serverTimestamp(),
     });
+    return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `batches/${id}`);
+  }
+}
+
+export async function duplicateBatch(source: BatchItem, nextOrder: number): Promise<string> {
+  return saveBatch({
+    name: `${source.name} (Copy)`.slice(0, 80),
+    timing: source.timing,
+    className: source.className,
+    courseName: source.courseName,
+    capacity: source.capacity,
+    feeOverride: source.feeOverride ?? null,
+    teacherName: source.teacherName,
+    teacherEmail: source.teacherEmail,
+    teacherId: source.teacherId,
+    description: source.description,
+    bannerUrl: source.bannerUrl,
+    bannerMediaId: source.bannerMediaId,
+    archived: false,
+    scheduledDays: source.scheduledDays,
+    scheduleStartDate: source.scheduleStartDate,
+    instagramUrl: source.instagramUrl,
+    telegramUrl: source.telegramUrl,
+    whatsappUrl: source.whatsappUrl,
+    socialLinksActive: source.socialLinksActive,
+    logoUrl: source.logoUrl,
+    logoMediaId: source.logoMediaId,
+    active: true,
+    order: nextOrder,
+  });
+}
+
+export async function archiveOrDeleteBatch(
+  batchItem: BatchItem,
+  students: StudentRecord[],
+  applications: AdmissionApplication[]
+): Promise<{ action: 'archived' | 'deleted'; linkedCount: number }> {
+  const normName = batchItem.name.trim().toLowerCase();
+  const normTiming = batchItem.timing.trim().toLowerCase();
+
+  const matchesBatch = (rawBatch?: string) => {
+    const val = (rawBatch || '').trim().toLowerCase();
+    return val === batchItem.id.toLowerCase() || val === normName || val === normTiming;
+  };
+
+  const linkedStudents = students.filter((s) => matchesBatch(s.batch)).length;
+  const linkedApps = applications.filter((a) => matchesBatch(a.batch)).length;
+  const linkedCount = linkedStudents + linkedApps;
+
+  if (linkedCount > 0) {
+    await saveBatch({
+      ...batchItem,
+      active: false,
+      archived: true,
+    });
+    return { action: 'archived', linkedCount };
+  }
+
+  try {
+    await deleteDoc(doc(db, 'batches', batchItem.id));
+    return { action: 'deleted', linkedCount: 0 };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `batches/${batchItem.id}`);
   }
 }
 
@@ -2210,6 +2597,50 @@ export async function deleteBatch(id: string): Promise<void> {
     await deleteDoc(doc(db, 'batches', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `batches/${id}`);
+  }
+}
+
+export async function saveTeacher(
+  teacher: Omit<TeacherRecord, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
+): Promise<string> {
+  const cleanEmail = teacher.email.trim().toLowerCase().slice(0, 200);
+  const cleanUid = (teacher.uid || '').trim();
+  const deterministicEmailId = cleanEmail
+    ? `t_${cleanEmail.replace(/[^a-z0-9]/g, '_').slice(0, 100)}`
+    : `teacher_${Date.now()}`;
+  const id = sanitizeId(teacher.id || cleanUid || deterministicEmailId);
+  const assignedBatchIds = Array.isArray(teacher.assignedBatchIds)
+    ? [...new Set(teacher.assignedBatchIds.map((b) => sanitizeId(b)).filter(Boolean))].slice(0, 50)
+    : [];
+
+  try {
+    const ref = doc(db, 'teachers', id);
+    const existing = await getDoc(ref).catch(() => null);
+    const existingData = existing?.exists() ? existing.data() : null;
+
+    await setDoc(ref, {
+      uid: cleanUid.slice(0, 128),
+      name: teacher.name.trim().slice(0, 120),
+      email: cleanEmail,
+      phone: cleanPhone(teacher.phone || '').slice(0, 15),
+      specialization: (teacher.specialization || 'Chemistry').trim().slice(0, 120),
+      assignedBatchIds,
+      canCollectFees: Boolean(teacher.canCollectFees),
+      active: Boolean(teacher.active),
+      createdAt: existingData?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `teachers/${id}`);
+  }
+}
+
+export async function deleteTeacher(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'teachers', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `teachers/${id}`);
   }
 }
 
@@ -2356,6 +2787,9 @@ export function subscribeAdminCollections(handlers: {
   onAttendance?: (items: AttendanceRecord[]) => void;
   onAttendanceAuditLogs?: (items: AttendanceAuditLog[]) => void;
   onAttendanceHolidays?: (items: AttendanceHoliday[]) => void;
+  onTeacherBanners?: (items: TeacherBannerItem[]) => void;
+  onTeachers?: (items: TeacherRecord[]) => void;
+  onFeeAuditLogs?: (items: FeeAuditLog[]) => void;
   onError?: (err: Error) => void;
 }): () => void {
   const report = (err: unknown, path: string) => {
@@ -2558,6 +2992,109 @@ export function subscribeAdminCollections(handlers: {
           ),
         ]
       : []),
+    ...(handlers.onTeacherBanners
+      ? [
+          onSnapshot(
+            collection(db, 'teacherBanners'),
+            (snap) => {
+              const items = snap.docs
+                .map((d) => ({ id: d.id, ...d.data() }) as TeacherBannerItem)
+                .sort((a, b) => (toEpochMs(b.updatedAt) || 0) - (toEpochMs(a.updatedAt) || 0));
+              handlers.onTeacherBanners?.(items);
+            },
+            (err) => report(err, 'teacherBanners')
+          ),
+        ]
+      : []),
+    ...(handlers.onTeachers
+      ? [
+          onSnapshot(
+            collection(db, 'teachers'),
+            (snap) => {
+              const items = snap.docs
+                .map((d) => ({ id: d.id, ...d.data() }) as TeacherRecord)
+                .sort((a, b) => a.name.localeCompare(b.name));
+              handlers.onTeachers?.(items);
+            },
+            (err) => report(err, 'teachers')
+          ),
+        ]
+      : []),
+    ...(handlers.onFeeAuditLogs
+      ? [
+          onSnapshot(
+            collection(db, 'feeAuditLogs'),
+            (snap) => {
+              const items = snap.docs
+                .map((d) => ({ id: d.id, ...d.data() }) as FeeAuditLog)
+                .sort((a, b) => (toEpochMs(b.modifiedAt) || 0) - (toEpochMs(a.modifiedAt) || 0));
+              handlers.onFeeAuditLogs?.(items);
+            },
+            (err) => report(err, 'feeAuditLogs')
+          ),
+        ]
+      : []),
+  ];
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
+/**
+ * Teacher-scoped subscription: loads only public active batches, institute settings,
+ * and this teacher's own banners so teachers cannot inspect unauthorized collections.
+ */
+export function subscribeTeacherCollections(
+  teacherEmail: string,
+  handlers: {
+    onBatches: (items: BatchItem[]) => void;
+    onTeacherBanners: (items: TeacherBannerItem[]) => void;
+    onSettings: (settings: InstituteSettings) => void;
+    onError?: (err: Error) => void;
+  }
+): () => void {
+  const normEmail = teacherEmail.trim().toLowerCase();
+  const report = (err: unknown, path: string) => {
+    try {
+      handleFirestoreError(err, OperationType.LIST, path);
+    } catch (wrapped) {
+      handlers.onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+    }
+  };
+
+  const unsubs = [
+    onSnapshot(
+      query(collection(db, 'batches'), where('active', '==', true)),
+      (snap) => {
+        const items = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }) as BatchItem)
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        handlers.onBatches(items);
+      },
+      (err) => report(err, 'batches')
+    ),
+    onSnapshot(
+      query(collection(db, 'teacherBanners'), where('teacherEmail', '==', normEmail)),
+      (snap) => {
+        const items = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }) as TeacherBannerItem)
+          .sort((a, b) => (toEpochMs(b.updatedAt) || 0) - (toEpochMs(a.updatedAt) || 0));
+        handlers.onTeacherBanners(items);
+      },
+      (err) => report(err, 'teacherBanners')
+    ),
+    onSnapshot(
+      doc(db, 'settings', 'main'),
+      (snap) => {
+        if (snap.exists()) {
+          handlers.onSettings({ id: snap.id, ...snap.data() } as InstituteSettings);
+        } else {
+          handlers.onSettings(DEFAULT_SETTINGS);
+        }
+      },
+      (err) => report(err, 'settings/main')
+    ),
   ];
 
   return () => {

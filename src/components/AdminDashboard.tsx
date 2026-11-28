@@ -17,6 +17,8 @@ import {
   Home,
   IdCard,
   Image as ImageIcon,
+  IndianRupee,
+  Layers,
   LayoutDashboard,
   LayoutTemplate,
   Link2,
@@ -27,7 +29,10 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  UserSearch,
+  Users,
   X,
   XCircle,
 } from 'lucide-react';
@@ -36,6 +41,7 @@ import { getClientIstNow } from '../lib/attendanceUtils';
 import { auth } from '../lib/firebase';
 import {
   approveApplicationAndCreateStudent,
+  cleanPhone,
   deleteApplicationRecord,
   initializeDefaultCatalogInFirestore,
   markApplicationUnderReview,
@@ -43,6 +49,7 @@ import {
   rejectApplication,
   saveInstituteSettings,
   subscribeAdminCollections,
+  subscribeTeacherCollections,
   syncApprovedStudentsPublicAttendance,
   syncMissingTrackingRecords,
   toggleStudentStatus,
@@ -60,6 +67,7 @@ import {
   BannerItem,
   BatchItem,
   CourseItem,
+  FeeAuditLog,
   FeeRule,
   GalleryItem,
   InstituteSettings,
@@ -70,8 +78,12 @@ import {
   StudentClass,
   StudentRecord,
   StudentStream,
+  TeacherBannerItem,
+  TeacherRecord,
+  UserAccessRole,
 } from '../types';
 import { AdminAttendancePanel } from './AdminAttendancePanel';
+import { AdminBatchManager } from './AdminBatchManager';
 import {
   AdminBannersPanel,
   AdminGalleryPanel,
@@ -79,15 +91,23 @@ import {
   AdminSettingsPanel,
 } from './AdminCmsManager';
 import { AdminFeeManager } from './AdminFeeManager';
+import { AdminPaymentCollection } from './AdminPaymentCollection';
 import { AdminPendingFeesPanel } from './AdminPendingFeesPanel';
 import { AdminQrScanner } from './AdminQrScanner';
 import { AdminSocialLinksPanel } from './AdminSocialLinksPanel';
+import {
+  AdminStudentSearchPanel,
+  CompleteStudentRecordModal,
+} from './AdminStudentSearchPanel';
 import { BrandLogo } from './BrandLogo';
 import { DigitalIdCardModal } from './DigitalIdCardModal';
 import { ResolvedImage } from './ResolvedImage';
+import { TeacherBannersPanel } from './TeacherBannersPanel';
 
 interface AdminDashboardProps {
   user: User;
+  userRole?: UserAccessRole;
+  teacherProfile?: TeacherRecord;
   onNavigatePublic: (view: PublicView) => void;
   onPublicDataChanged: () => void;
 }
@@ -97,10 +117,13 @@ const inputCls =
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   user,
+  userRole = 'admin',
+  teacherProfile,
   onNavigatePublic,
   onPublicDataChanged,
 }) => {
-  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const isTeacherOnly = userRole === 'teacher';
+  const [activeTab, setActiveTab] = useState<AdminTab>(isTeacherOnly ? 'teacherBanners' : 'overview');
   const [settingsSubTab, setSettingsSubTab] = useState<'general' | 'branding' | 'idcard'>('general');
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
 
@@ -120,9 +143,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [attendanceAuditLogs, setAttendanceAuditLogs] = useState<AttendanceAuditLog[]>([]);
   const [attendanceHolidays, setAttendanceHolidays] = useState<AttendanceHoliday[]>([]);
+  const [teacherBanners, setTeacherBanners] = useState<TeacherBannerItem[]>([]);
+  const [teachers, setTeachers] = useState<TeacherRecord[]>([]);
+  const [feeAuditLogs, setFeeAuditLogs] = useState<FeeAuditLog[]>([]);
   const [syncError, setSyncError] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState('');
+
+  // Overview filters (Class, Batch, Date)
+  const [overviewFilterClass, setOverviewFilterClass] = useState('');
+  const [overviewFilterBatch, setOverviewFilterBatch] = useState('');
+  const [overviewFilterDate, setOverviewFilterDate] = useState(getClientIstNow().date);
+
+  // Header Global Search state
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+
+  // Complete Student Record Modal & Payment Collection Quick-Jump
+  const [inspectedStudent, setInspectedStudent] = useState<StudentRecord | null>(null);
+  const [paymentTargetStudentId, setPaymentTargetStudentId] = useState<string | null>(null);
 
   // Applications search & filters
   const [appSearch, setAppSearch] = useState('');
@@ -160,6 +199,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   useEffect(() => {
+    if (isTeacherOnly) {
+      const unsub = subscribeTeacherCollections(user.email || '', {
+        onBatches: (list) => {
+          setBatches(list);
+          setCollectionsLoaded((prev) => (prev.batches ? prev : { ...prev, batches: true }));
+        },
+        onTeacherBanners: setTeacherBanners,
+        onSettings: setSettings,
+        onError: (err) => setSyncError(err.message),
+      });
+      return () => {
+        unsub();
+        onPublicDataChanged();
+      };
+    }
+
     const unsub = subscribeAdminCollections({
       onApplications: (list) => {
         setApplications(list);
@@ -169,6 +224,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setStudents(list);
         setCollectionsLoaded((prev) => (prev.students ? prev : { ...prev, students: true }));
         setIdCardStudent((prev) =>
+          prev ? list.find((s) => s.studentId === prev.studentId) || prev : null
+        );
+        setInspectedStudent((prev) =>
           prev ? list.find((s) => s.studentId === prev.studentId) || prev : null
         );
       },
@@ -191,6 +249,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       },
       onAttendanceAuditLogs: setAttendanceAuditLogs,
       onAttendanceHolidays: setAttendanceHolidays,
+      onTeacherBanners: setTeacherBanners,
+      onTeachers: setTeachers,
+      onFeeAuditLogs: setFeeAuditLogs,
       onError: (err) => setSyncError(err.message),
     });
 
@@ -198,7 +259,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       unsub();
       onPublicDataChanged();
     };
-  }, [onPublicDataChanged]);
+  }, [isTeacherOnly, user.email, onPublicDataChanged]);
 
   const trackingBackfilledRef = useRef(false);
 
@@ -252,39 +313,127 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // 8 Real Live KPIs (Zero Fake Statistics)
+  // Filterable Real Live KPIs (Part 7: Class, Batch, and Date filters)
   const kpis = useMemo(() => {
     const todayStr = new Date().toDateString();
-    const pendingApps = applications.filter((a) => a.status === 'pending');
-    const approvedApps = applications.filter((a) => a.status === 'approved');
-    const rejectedApps = applications.filter((a) => a.status === 'rejected');
-    const todaysAdmissions = applications.filter((a) => {
+    const filteredStudents = students.filter((s) => {
+      if (overviewFilterClass && s.studentClass !== overviewFilterClass) return false;
+      if (overviewFilterBatch && s.batch !== overviewFilterBatch) return false;
+      return true;
+    });
+    const filteredStudentIds = new Set(filteredStudents.map((s) => s.studentId));
+    const filteredApps = applications.filter((a) => {
+      if (overviewFilterClass && a.studentClass !== overviewFilterClass) return false;
+      if (overviewFilterBatch && a.batch !== overviewFilterBatch) return false;
+      return true;
+    });
+
+    const pendingApps = filteredApps.filter((a) => a.status === 'pending');
+    const approvedApps = filteredApps.filter((a) => a.status === 'approved');
+    const rejectedApps = filteredApps.filter((a) => a.status === 'rejected');
+    const todaysAdmissions = filteredApps.filter((a) => {
       const dt = a.submittedAt?.toDate ? a.submittedAt.toDate() : null;
       return dt ? dt.toDateString() === todayStr : false;
     });
 
-    const totalFeesCollected = payments.reduce((sum, p) => sum + (p.amount || 0), 0);
-    const pendingStudentFees = students.reduce(
+    const activeBatchesCount = batches.filter((b) => {
+      if (b.archived) return false;
+      if (overviewFilterClass && b.className && b.className !== overviewFilterClass) return false;
+      if (overviewFilterBatch && b.timing !== overviewFilterBatch) return false;
+      return true;
+    }).length;
+
+    const totalFeesExpected = filteredStudents.reduce((sum, s) => sum + (s.feeAmount || 0), 0);
+    const totalFeesCollectedFromStudents = filteredStudents.reduce(
+      (sum, s) => sum + (s.paidAmount || 0),
+      0
+    );
+    const totalFeesCollectedPayments =
+      overviewFilterClass || overviewFilterBatch
+        ? totalFeesCollectedFromStudents
+        : payments.reduce((sum, p) => sum + (p.amount || 0), 0);
+
+    const pendingStudentFees = filteredStudents.reduce(
       (sum, s) => sum + Math.max(0, (s.feeAmount || 0) - (s.paidAmount || 0)),
       0
     );
-    const pendingAppFees = pendingApps.reduce(
-      (sum, a) => sum + Math.max(0, (a.feeAmount || 0) - (a.paidAmount || 0)),
-      0
-    );
+
+    const selectedDateAttendance = attendance.filter((a) => {
+      if (a.attendanceDate !== overviewFilterDate) return false;
+      if (a.attendanceStatus !== 'Present') return false;
+      if (overviewFilterClass || overviewFilterBatch) {
+        return filteredStudentIds.has(a.studentId);
+      }
+      return true;
+    }).length;
 
     return {
-      totalStudents: students.length,
-      newApplications: applications.length,
-      approvedStudents: students.filter((s) => s.status === 'active').length,
+      totalStudents: filteredStudents.length,
+      newApplications: filteredApps.length,
+      approvedStudents: filteredStudents.filter((s) => s.status === 'active').length,
       approvedApplicationsCount: approvedApps.length,
       rejectedApplications: rejectedApps.length,
       pendingApplications: pendingApps.length,
-      totalFeesCollected,
-      pendingFees: pendingStudentFees + pendingAppFees,
+      totalBatches: activeBatchesCount,
+      totalTeachers: teachers.filter((t) => t.active).length || 1,
+      totalFeesExpected,
+      totalFeesCollected: totalFeesCollectedPayments,
+      pendingFees: pendingStudentFees,
+      todaysAttendance: selectedDateAttendance,
       todaysAdmissions: todaysAdmissions.length,
     };
-  }, [applications, students, payments]);
+  }, [
+    applications,
+    students,
+    payments,
+    batches,
+    teachers,
+    attendance,
+    overviewFilterClass,
+    overviewFilterBatch,
+    overviewFilterDate,
+  ]);
+
+  // Part 6: Admin Header Global Search results (capped & fast)
+  const globalSearchResults = useMemo(() => {
+    const q = globalSearchQuery.trim();
+    if (isTeacherOnly || q.length < 2) {
+      return { students: [] as StudentRecord[], batches: [] as BatchItem[], teachers: [] as TeacherRecord[] };
+    }
+    const qLower = q.toLowerCase();
+    const qMobile = cleanPhone(q);
+    const qDigits = q.replace(/[^0-9]/g, '');
+    const qCode = q.replace(/^ZOC:/i, '').trim().toUpperCase();
+
+    const matchedStudents = students
+      .filter((s) => {
+        const sMob = cleanPhone(s.studentMobile);
+        const sWa = cleanPhone(s.studentWhatsapp);
+        const mobileMatch =
+          (qMobile.length >= 4 && (sMob.includes(qMobile) || sWa.includes(qMobile))) ||
+          (qDigits.length >= 4 && (sMob.includes(qDigits) || sWa.includes(qDigits)));
+        const nameMatch = s.studentName.toLowerCase().includes(qLower);
+        const idMatch =
+          s.studentId.toUpperCase().includes(qCode) ||
+          s.applicationNumber.toUpperCase().includes(qCode);
+        return mobileMatch || nameMatch || idMatch;
+      })
+      .slice(0, 6);
+
+    const matchedBatches = batches
+      .filter((b) =>
+        `${b.name} ${b.timing} ${b.className || ''} ${b.courseName || ''} ${b.teacherName || ''}`
+          .toLowerCase()
+          .includes(qLower)
+      )
+      .slice(0, 3);
+
+    const matchedTeachers = teachers
+      .filter((t) => `${t.name} ${t.email} ${t.specialization || ''}`.toLowerCase().includes(qLower))
+      .slice(0, 3);
+
+    return { students: matchedStudents, batches: matchedBatches, teachers: matchedTeachers };
+  }, [globalSearchQuery, isTeacherOnly, students, batches, teachers]);
 
   const pendingPaymentStudents = useMemo(() => {
     const list: {
@@ -467,39 +616,88 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     showToast(`New 4-digit security code for ${student.studentName}: ${newCode}`);
   };
 
-  const navItems: { id: AdminTab; label: string; icon: React.ReactNode; badge?: number }[] = [
-    { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
-    {
-      id: 'applications',
-      label: 'Applications',
-      icon: <ClipboardList className="w-4 h-4" />,
-      badge: kpis.pendingApplications > 0 ? kpis.pendingApplications : undefined,
-    },
-    { id: 'students', label: 'Students', icon: <GraduationCap className="w-4 h-4" /> },
-    { id: 'attendance', label: 'Attendance', icon: <CalendarCheck className="w-4 h-4" /> },
-    { id: 'scanner', label: 'QR Scanner', icon: <QrCode className="w-4 h-4" /> },
-    { id: 'fees', label: 'Fees', icon: <CreditCard className="w-4 h-4" /> },
-    {
-      id: 'pendingFees',
-      label: 'Pending Fees',
-      icon: <CreditCard className="w-4 h-4 text-amber-500" />,
-      badge: pendingPaymentStudents.length > 0 ? pendingPaymentStudents.length : undefined,
-    },
-    { id: 'banners', label: 'Homepage Banners', icon: <LayoutTemplate className="w-4 h-4" /> },
-    { id: 'social', label: 'Social & Batch Links', icon: <Link2 className="w-4 h-4" /> },
-    { id: 'gallery', label: 'Gallery', icon: <ImageIcon className="w-4 h-4" /> },
-    { id: 'notices', label: 'Notices & Courses', icon: <Bell className="w-4 h-4" /> },
-    { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
-  ];
+  const pendingTeacherBannersCount = useMemo(
+    () => teacherBanners.filter((tb) => tb.status === 'pending').length,
+    [teacherBanners]
+  );
 
-  const moreMenuTabs: AdminTab[] = ['students', 'fees', 'pendingFees', 'banners', 'social', 'gallery', 'notices', 'settings'];
+  const navItems: { id: AdminTab; label: string; icon: React.ReactNode; badge?: number }[] = isTeacherOnly
+    ? [
+        {
+          id: 'teacherBanners',
+          label: 'My Batches & Banners',
+          icon: <Sparkles className="w-4 h-4" />,
+        },
+      ]
+    : [
+        { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
+        {
+          id: 'batches',
+          label: 'Batch Management',
+          icon: <Layers className="w-4 h-4" />,
+          badge: batches.filter((b) => b.active && !b.archived).length || undefined,
+        },
+        {
+          id: 'searchStudent',
+          label: 'Search Any Student',
+          icon: <UserSearch className="w-4 h-4" />,
+        },
+        {
+          id: 'paymentCollection',
+          label: 'Payment Collection',
+          icon: <IndianRupee className="w-4 h-4" />,
+        },
+        {
+          id: 'teacherBanners',
+          label: 'Teacher Banners',
+          icon: <Sparkles className="w-4 h-4" />,
+          badge: pendingTeacherBannersCount > 0 ? pendingTeacherBannersCount : undefined,
+        },
+        {
+          id: 'applications',
+          label: 'Applications',
+          icon: <ClipboardList className="w-4 h-4" />,
+          badge: kpis.pendingApplications > 0 ? kpis.pendingApplications : undefined,
+        },
+        { id: 'students', label: 'Students', icon: <GraduationCap className="w-4 h-4" /> },
+        { id: 'attendance', label: 'Attendance', icon: <CalendarCheck className="w-4 h-4" /> },
+        { id: 'scanner', label: 'QR Scanner', icon: <QrCode className="w-4 h-4" /> },
+        { id: 'fees', label: 'Fee Rules & Ledger', icon: <CreditCard className="w-4 h-4" /> },
+        {
+          id: 'pendingFees',
+          label: 'Pending Fees',
+          icon: <CreditCard className="w-4 h-4 text-amber-500" />,
+          badge: pendingPaymentStudents.length > 0 ? pendingPaymentStudents.length : undefined,
+        },
+        { id: 'banners', label: 'Homepage Banners', icon: <LayoutTemplate className="w-4 h-4" /> },
+        { id: 'social', label: 'Social & Batch Links', icon: <Link2 className="w-4 h-4" /> },
+        { id: 'gallery', label: 'Gallery', icon: <ImageIcon className="w-4 h-4" /> },
+        { id: 'notices', label: 'Notices & Courses', icon: <Bell className="w-4 h-4" /> },
+        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+      ];
+
+  const moreMenuTabs: AdminTab[] = [
+    'batches',
+    'teacherBanners',
+    'applications',
+    'students',
+    'attendance',
+    'scanner',
+    'fees',
+    'pendingFees',
+    'banners',
+    'social',
+    'gallery',
+    'notices',
+    'settings',
+  ];
   const isMoreTabActive = moreMenuTabs.includes(activeTab);
 
   const uniqueCourseNames = Array.from(
     new Set([...courses.map((c) => c.title), ...applications.map((a) => a.course)])
   );
   const uniqueBatchNames = Array.from(
-    new Set([...batches.map((b) => b.timing), ...applications.map((a) => a.batch)])
+    new Set([...batches.map((b) => b.timing), ...applications.map((a) => a.batch), ...students.map((s) => s.batch)])
   );
 
   // Real-data ratios for minimal charts
@@ -524,7 +722,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <p className="font-display text-xs font-bold text-gray-900 truncate">
               {settings.instituteName}
             </p>
-            <p className="text-[11px] text-violet-700 font-medium">Admin Panel</p>
+            <p className="text-[11px] text-violet-700 font-medium">
+              {isTeacherOnly ? 'Teacher Portal' : 'Admin Panel'}
+            </p>
           </div>
         </div>
 
@@ -556,7 +756,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="p-3 border-t border-gray-200 space-y-1.5">
           <div className="px-2 pb-1.5">
             <p className="text-xs font-semibold text-gray-900 truncate">
-              {user.displayName || 'Institute Admin'}
+              {teacherProfile?.name || user.displayName || 'Institute Admin'}
             </p>
             <p className="text-[11px] text-gray-500 truncate">{user.email}</p>
           </div>
@@ -584,9 +784,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* Main Workspace */}
       <div className="flex-1 flex flex-col min-w-0 bg-white">
-        {/* Compact Top Workspace Bar */}
+        {/* Compact Top Workspace Bar with Persistent Admin Global Search (Part 6) */}
         <header className="no-print sticky top-0 z-30 h-14 border-b border-gray-200 bg-white/95 backdrop-blur-sm px-4 sm:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
             <BrandLogo
               settings={settings}
               variant="app"
@@ -595,21 +795,163 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               roundedClass="rounded-lg"
               className="lg:hidden"
             />
-            <span className="text-xs sm:text-sm font-semibold text-gray-900 truncate">
+            <span className="text-xs sm:text-sm font-semibold text-gray-900 truncate hidden sm:inline">
               {currentTabLabel}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab('scanner')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <QrCode className="w-3.5 h-3.5" />
-              Scan ID
-            </button>
-          </div>
+          {/* Part 6: Admin Search Everywhere */}
+          {!isTeacherOnly && (
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={globalSearchQuery}
+                onFocus={() => setGlobalSearchOpen(true)}
+                onBlur={() => window.setTimeout(() => setGlobalSearchOpen(false), 200)}
+                onChange={(e) => {
+                  setGlobalSearchQuery(e.target.value);
+                  setGlobalSearchOpen(true);
+                }}
+                placeholder="Search student mobile, name, ID, batch, teacher..."
+                className="w-full rounded-xl bg-gray-50 focus:bg-white border border-gray-200 focus:border-violet-500 pl-8 pr-7 py-1.5 text-xs text-gray-900 placeholder-gray-400 focus:outline-none transition-colors"
+              />
+              {globalSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setGlobalSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              {globalSearchOpen && globalSearchQuery.trim().length >= 2 && (
+                <div className="absolute left-0 right-0 top-full mt-1.5 rounded-2xl bg-white border border-gray-200 shadow-xl overflow-hidden z-50 max-h-96 overflow-y-auto">
+                  {globalSearchResults.students.length === 0 &&
+                  globalSearchResults.batches.length === 0 &&
+                  globalSearchResults.teachers.length === 0 ? (
+                    <p className="p-4 text-xs text-gray-500 text-center">
+                      No students, batches, or teachers matched &ldquo;{globalSearchQuery}&rdquo;.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-gray-100">
+                      {globalSearchResults.students.length > 0 && (
+                        <div className="p-2">
+                          <p className="px-2 py-1 text-[10px] font-bold text-violet-700 uppercase tracking-wider">
+                            Students
+                          </p>
+                          {globalSearchResults.students.map((stu) => (
+                            <button
+                              key={stu.id}
+                              type="button"
+                              onMouseDown={() => {
+                                setInspectedStudent(stu);
+                                setGlobalSearchOpen(false);
+                                setGlobalSearchQuery('');
+                              }}
+                              className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-violet-50 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-bold text-gray-900 truncate">{stu.studentName}</p>
+                                <p className="font-mono text-[11px] text-gray-500 truncate">
+                                  {stu.studentId} · {stu.studentMobile} · {stu.batch}
+                                </p>
+                              </div>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                  stu.paymentStatus === 'PAID'
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : stu.paymentStatus === 'PARTIAL'
+                                    ? 'bg-amber-50 text-amber-700'
+                                    : 'bg-red-50 text-red-700'
+                                }`}
+                              >
+                                {stu.paymentStatus}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {globalSearchResults.batches.length > 0 && (
+                        <div className="p-2">
+                          <p className="px-2 py-1 text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                            Batches
+                          </p>
+                          {globalSearchResults.batches.map((b) => (
+                            <button
+                              key={b.id}
+                              type="button"
+                              onMouseDown={() => {
+                                setActiveTab('batches');
+                                setGlobalSearchOpen(false);
+                                setGlobalSearchQuery('');
+                              }}
+                              className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-gray-50 flex items-center justify-between text-xs cursor-pointer"
+                            >
+                              <span className="font-semibold text-gray-900 truncate">
+                                {b.name} ({b.timing})
+                              </span>
+                              <span className="text-[10px] text-violet-700 font-semibold">
+                                {b.className || 'Batch'}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {globalSearchResults.teachers.length > 0 && (
+                        <div className="p-2">
+                          <p className="px-2 py-1 text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                            Teachers
+                          </p>
+                          {globalSearchResults.teachers.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onMouseDown={() => {
+                                setActiveTab('batches');
+                                setGlobalSearchOpen(false);
+                                setGlobalSearchQuery('');
+                              }}
+                              className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-gray-50 flex items-center justify-between text-xs cursor-pointer"
+                            >
+                              <span className="font-semibold text-gray-900 truncate">{t.name}</span>
+                              <span className="text-[10px] font-mono text-gray-500 truncate">
+                                {t.email}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isTeacherOnly && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('paymentCollection')}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-700 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <IndianRupee className="w-3.5 h-3.5" />
+                Collect Fee
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('scanner')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                Scan ID
+              </button>
+            </div>
+          )}
         </header>
 
         <main className="flex-1 p-4 sm:p-6 pb-20 lg:pb-8 max-w-6xl w-full mx-auto space-y-5">
@@ -646,9 +988,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {/* =============================================================== */}
-          {/* TAB 1: OVERVIEW (8 LIVE KPIs + 2 MINIMAL REAL-DATA CHARTS)      */}
+          {/* TAB 1: OVERVIEW (8 LIVE KPIs + CLASS/BATCH/DATE FILTERS)        */}
           {/* =============================================================== */}
-          {activeTab === 'overview' && (
+          {activeTab === 'overview' && !isTeacherOnly && (
             <div className="space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -656,7 +998,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Institute Overview
                   </h1>
                   <p className="text-xs sm:text-sm text-gray-500">
-                    Live statistics from Firebase Firestore.
+                    Live real-time summary from Firebase Firestore with Class, Batch, and Date filters.
                   </p>
                 </div>
 
@@ -677,25 +1019,86 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </div>
 
-              {/* 8 Compact Live Stat Cards */}
+              {/* Part 7: Live Class, Batch, and Date Filter Bar */}
+              <div className="app-card rounded-2xl p-3.5 flex flex-wrap items-center gap-2.5">
+                <select
+                  value={overviewFilterClass}
+                  onChange={(e) => setOverviewFilterClass(e.target.value)}
+                  className="rounded-xl bg-gray-50 border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-700 focus:outline-none focus:border-violet-500"
+                >
+                  <option value="">All Classes</option>
+                  {CLASS_OPTIONS.map((cls) => (
+                    <option key={cls} value={cls}>
+                      {cls}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={overviewFilterBatch}
+                  onChange={(e) => setOverviewFilterBatch(e.target.value)}
+                  className="rounded-xl bg-gray-50 border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-700 focus:outline-none focus:border-violet-500"
+                >
+                  <option value="">All Batches</option>
+                  {uniqueBatchNames.map((bt) => (
+                    <option key={bt} value={bt}>
+                      {bt}
+                    </option>
+                  ))}
+                </select>
+
+                <input
+                  type="date"
+                  value={overviewFilterDate}
+                  onChange={(e) => setOverviewFilterDate(e.target.value)}
+                  className="rounded-xl bg-gray-50 border border-gray-200 px-3 py-2 text-xs font-mono font-semibold text-gray-700 focus:outline-none focus:border-violet-500"
+                />
+
+                {(overviewFilterClass || overviewFilterBatch || overviewFilterDate !== getClientIstNow().date) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverviewFilterClass('');
+                      setOverviewFilterBatch('');
+                      setOverviewFilterDate(getClientIstNow().date);
+                    }}
+                    className="px-3 py-2 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Reset Filters
+                  </button>
+                )}
+              </div>
+
+              {/* 8 Required Live Stat Cards */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                 {[
                   { label: 'Total Students', value: kpis.totalStudents, tone: 'text-gray-900' },
-                  { label: 'Applications', value: kpis.newApplications, tone: 'text-violet-700' },
                   { label: 'Active Students', value: kpis.approvedStudents, tone: 'text-emerald-600' },
-                  { label: 'Pending Apps', value: kpis.pendingApplications, tone: 'text-amber-600' },
-                  { label: 'Rejected Apps', value: kpis.rejectedApplications, tone: 'text-red-600' },
+                  { label: 'Total Batches', value: kpis.totalBatches, tone: 'text-violet-700' },
+                  { label: 'Total Teachers', value: kpis.totalTeachers, tone: 'text-violet-700' },
                   {
-                    label: 'Fees Collected',
+                    label: 'Total Fees Expected',
+                    value: `₹${kpis.totalFeesExpected.toLocaleString('en-IN')}`,
+                    tone: 'text-gray-900',
+                  },
+                  {
+                    label: 'Total Fees Collected',
                     value: `₹${kpis.totalFeesCollected.toLocaleString('en-IN')}`,
                     tone: 'text-emerald-600',
                   },
                   {
-                    label: 'Pending Fees',
+                    label: 'Total Pending Fees',
                     value: `₹${kpis.pendingFees.toLocaleString('en-IN')}`,
                     tone: 'text-amber-600',
                   },
-                  { label: "Today's Apps", value: kpis.todaysAdmissions, tone: 'text-violet-700' },
+                  {
+                    label:
+                      overviewFilterDate === getClientIstNow().date
+                        ? "Today's Attendance"
+                        : `Attendance (${overviewFilterDate})`,
+                    value: kpis.todaysAttendance,
+                    tone: 'text-violet-700',
+                  },
                 ].map((stat) => (
                   <div key={stat.label} className="app-card rounded-2xl p-4">
                     <p className="text-[11px] sm:text-xs text-gray-500 font-medium">{stat.label}</p>
@@ -704,6 +1107,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </p>
                   </div>
                 ))}
+              </div>
+
+              {/* Quick Control Center Shortcuts */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('batches')}
+                  className="app-card rounded-2xl p-4 text-left hover:border-violet-300 transition-colors cursor-pointer"
+                >
+                  <Layers className="w-5 h-5 text-violet-600 mb-2" />
+                  <p className="text-xs font-bold text-gray-900">Batch Management</p>
+                  <p className="text-[11px] text-gray-500 mt-0.5">Add, edit, price &amp; assign teachers</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('searchStudent')}
+                  className="app-card rounded-2xl p-4 text-left hover:border-violet-300 transition-colors cursor-pointer"
+                >
+                  <UserSearch className="w-5 h-5 text-violet-600 mb-2" />
+                  <p className="text-xs font-bold text-gray-900">Search Any Student</p>
+                  <p className="text-[11px] text-gray-500 mt-0.5">Lookup by mobile, name or ID</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('paymentCollection')}
+                  className="app-card rounded-2xl p-4 text-left hover:border-violet-300 transition-colors cursor-pointer"
+                >
+                  <IndianRupee className="w-5 h-5 text-emerald-600 mb-2" />
+                  <p className="text-xs font-bold text-gray-900">Payment Collection</p>
+                  <p className="text-[11px] text-gray-500 mt-0.5">Record fees &amp; print PDF receipts</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('teacherBanners')}
+                  className="app-card rounded-2xl p-4 text-left hover:border-violet-300 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-5 h-5 text-violet-600 mb-2" />
+                  <p className="text-xs font-bold text-gray-900">Teacher Banners</p>
+                  <p className="text-[11px] text-gray-500 mt-0.5">
+                    {pendingTeacherBannersCount > 0
+                      ? `${pendingTeacherBannersCount} awaiting approval`
+                      : 'Manage batch banners'}
+                  </p>
+                </button>
               </div>
 
               {/* Minimal Real-Data Charts */}
@@ -1384,21 +1831,77 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           )}
 
+          {/* TAB: COMPLETE BATCH MANAGEMENT & TEACHERS (PART 1) */}
+          {activeTab === 'batches' && !isTeacherOnly && (
+            <AdminBatchManager
+              batches={batches}
+              courses={courses}
+              teachers={teachers}
+              students={students}
+              applications={applications}
+              settings={settings}
+              onToast={showToast}
+            />
+          )}
+
+          {/* TAB: SEARCH ANY STUDENT (PART 3) */}
+          {activeTab === 'searchStudent' && !isTeacherOnly && (
+            <AdminStudentSearchPanel
+              students={students}
+              applications={applications}
+              batches={batches}
+              onSelectStudent={(stu) => setInspectedStudent(stu)}
+              onSelectApplication={(app) => handleOpenApplicationProfile(app)}
+              onJumpCollectPayment={(stu) => {
+                setPaymentTargetStudentId(stu.studentId);
+                setActiveTab('paymentCollection');
+              }}
+            />
+          )}
+
+          {/* TAB: DEDICATED PAYMENT COLLECTION (PART 4) */}
+          {activeTab === 'paymentCollection' && !isTeacherOnly && (
+            <AdminPaymentCollection
+              students={students}
+              payments={payments}
+              batches={batches}
+              settings={settings}
+              adminEmail={user.email || 'admin'}
+              initialStudentId={paymentTargetStudentId}
+              onClearInitialStudent={() => setPaymentTargetStudentId(null)}
+              onToast={showToast}
+            />
+          )}
+
+          {/* TAB: TEACHER BATCH BANNERS / MY BATCHES (PART 2) */}
+          {activeTab === 'teacherBanners' && (
+            <TeacherBannersPanel
+              mode={isTeacherOnly ? 'teacher' : 'admin'}
+              teacherEmail={user.email || ''}
+              teacherName={teacherProfile?.name || user.displayName || settings.teacherName}
+              assignedBatchIds={teacherProfile?.assignedBatchIds}
+              batches={batches}
+              teachers={teachers}
+              teacherBanners={teacherBanners}
+              onToast={showToast}
+            />
+          )}
+
           {/* TAB 6: BANNER MANAGEMENT */}
-          {activeTab === 'banners' && (
+          {activeTab === 'banners' && !isTeacherOnly && (
             <AdminBannersPanel banners={banners} settings={settings} />
           )}
 
           {/* TAB 6B: SOCIAL MEDIA & BATCH LINKS */}
-          {activeTab === 'social' && (
+          {activeTab === 'social' && !isTeacherOnly && (
             <AdminSocialLinksPanel settings={settings} batches={batches} courses={courses} />
           )}
 
           {/* TAB 7: GALLERY MANAGEMENT */}
-          {activeTab === 'gallery' && <AdminGalleryPanel gallery={gallery} />}
+          {activeTab === 'gallery' && !isTeacherOnly && <AdminGalleryPanel gallery={gallery} />}
 
           {/* TAB 8: NOTICES, COURSES & BATCHES */}
-          {activeTab === 'notices' && (
+          {activeTab === 'notices' && !isTeacherOnly && (
             <AdminNoticesAndCatalogPanel
               notices={notices}
               courses={courses}
@@ -1407,7 +1910,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {/* TAB 9: SETTINGS, ID CARD TEACHER PROFILE & ADMINS */}
-          {activeTab === 'settings' && (
+          {activeTab === 'settings' && !isTeacherOnly && (
             <AdminSettingsPanel
               settings={settings}
               admins={admins}
@@ -1419,51 +1922,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </div>
 
       {/* Mobile Bottom Navigation Bar */}
-      <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 backdrop-blur-sm border-t border-gray-200 grid grid-cols-5">
-        {(
-          [
-            { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-            { id: 'applications', label: 'Apps', icon: ClipboardList, badge: kpis.pendingApplications },
-            { id: 'attendance', label: 'Attend', icon: CalendarCheck },
-            { id: 'scanner', label: 'Scan', icon: QrCode },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => {
-                setActiveTab(tab.id);
-                setMoreSheetOpen(false);
-              }}
-              className={`relative flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
-                active ? 'text-violet-700' : 'text-gray-500'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{tab.label}</span>
-              {'badge' in tab && tab.badge > 0 && (
-                <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-violet-600 text-white text-[9px] font-mono font-bold flex items-center justify-center tabular-nums">
-                  {tab.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
+      {!isTeacherOnly && (
+        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 backdrop-blur-sm border-t border-gray-200 grid grid-cols-5">
+          {(
+            [
+              { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+              { id: 'searchStudent', label: 'Search', icon: UserSearch },
+              { id: 'paymentCollection', label: 'Collect', icon: IndianRupee },
+              { id: 'batches', label: 'Batches', icon: Layers },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setMoreSheetOpen(false);
+                }}
+                className={`relative flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
+                  active ? 'text-violet-700' : 'text-gray-500'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
 
-        <button
-          type="button"
-          onClick={() => setMoreSheetOpen(true)}
-          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
-            isMoreTabActive || moreSheetOpen ? 'text-violet-700' : 'text-gray-500'
-          }`}
-        >
-          <MoreHorizontal className="w-4 h-4" />
-          <span>More</span>
-        </button>
-      </nav>
+          <button
+            type="button"
+            onClick={() => setMoreSheetOpen(true)}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
+              isMoreTabActive || moreSheetOpen ? 'text-violet-700' : 'text-gray-500'
+            }`}
+          >
+            <MoreHorizontal className="w-4 h-4" />
+            <span>More</span>
+          </button>
+        </nav>
+      )}
 
       {/* Mobile "More" Bottom Sheet */}
       {moreSheetOpen && (
@@ -2042,6 +2542,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* COMPLETE STUDENT RECORD MODAL (GLOBAL SEARCH / STUDENT DETAILS)   */}
+      {/* ================================================================= */}
+      {inspectedStudent && (
+        <CompleteStudentRecordModal
+          student={inspectedStudent}
+          applications={applications}
+          payments={payments}
+          attendance={attendance}
+          attendanceHolidays={attendanceHolidays}
+          batches={batches}
+          feeAuditLogs={feeAuditLogs}
+          settings={settings}
+          adminEmail={user.email || 'admin'}
+          onClose={() => setInspectedStudent(null)}
+          onOpenIdCard={(stu) => setIdCardStudent(stu)}
+          onJumpCollectPayment={(stu) => {
+            setPaymentTargetStudentId(stu.studentId);
+            setActiveTab('paymentCollection');
+          }}
+          onToast={showToast}
+        />
       )}
 
       {/* ================================================================= */}

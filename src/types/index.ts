@@ -4,7 +4,7 @@ export type Gender = 'Male' | 'Female' | 'Other';
 export type ApplicationStatus = 'pending' | 'approved' | 'rejected';
 export type PaymentStatus = 'PENDING' | 'PARTIAL' | 'PAID';
 export type StudentStatus = 'active' | 'suspended';
-export type PaymentMethod = 'Cash' | 'UPI' | 'Bank Transfer' | 'Card' | 'Cheque';
+export type PaymentMethod = 'Cash' | 'UPI' | 'Bank Transfer' | 'Card' | 'Cheque' | 'Other';
 export type NoticeCategory = 'Admission' | 'Exam' | 'Schedule' | 'General';
 export type ScanStatusResult = 'VALID' | 'PENDING' | 'INVALID';
 export type AdmissionStage =
@@ -173,6 +173,13 @@ export interface BatchItem {
   courseName?: string;
   capacity?: number;
   feeOverride?: number | null;
+  teacherName?: string;
+  teacherEmail?: string;
+  teacherId?: string;
+  description?: string;
+  bannerUrl?: string;
+  bannerMediaId?: string;
+  archived?: boolean;
   scheduledDays?: number[]; // 0=Sun..6=Sat
   scheduleStartDate?: string; // YYYY-MM-DD
   instagramUrl?: string;
@@ -216,15 +223,48 @@ export interface PaymentRecord {
   studentId?: string;
   applicationId?: string;
   studentName: string;
+  studentClass?: string;
   course?: string;
   batch?: string;
   amount: number;
+  previousPaid?: number;
+  updatedPaid?: number;
+  remainingBalance?: number;
+  paymentDate?: string; // YYYY-MM-DD
   method: PaymentMethod;
   referenceNo?: string;
   notes?: string;
   recordedBy: string;
   paidAt: TimestampLike | null;
 }
+
+export interface TeacherRecord {
+  id: string;
+  uid?: string;
+  name: string;
+  email: string;
+  phone?: string;
+  specialization?: string;
+  assignedBatchIds: string[];
+  canCollectFees?: boolean;
+  active: boolean;
+  createdAt?: TimestampLike | null;
+  updatedAt?: TimestampLike | null;
+}
+
+export interface FeeAuditLog {
+  id: string;
+  logId: string;
+  studentId: string;
+  studentName: string;
+  previousFee: number;
+  newFee: number;
+  reason: string;
+  modifiedBy: string;
+  modifiedAt: TimestampLike | null;
+}
+
+export type UserAccessRole = 'admin' | 'teacher' | 'none';
 
 export type BannerApprovalStatus = 'pending' | 'approved' | 'rejected';
 
@@ -440,6 +480,10 @@ export type PublicView = 'home' | 'apply' | 'track' | 'attendance' | 'admin';
 
 export type AdminTab =
   | 'overview'
+  | 'batches'
+  | 'searchStudent'
+  | 'paymentCollection'
+  | 'teacherBanners'
   | 'applications'
   | 'students'
   | 'attendance'
