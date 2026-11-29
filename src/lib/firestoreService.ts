@@ -747,7 +747,8 @@ export async function fetchTrackingProfileByApplicationNumber(
       const profKey = await buildProfileKey(norm, cleanedMobile);
       const profSnap = await getDoc(doc(db, 'studentTrackingProfiles', profKey));
       if (profSnap.exists()) {
-        return { id: profSnap.id, ...profSnap.data() } as StudentTrackingProfile;
+        const raw = profSnap.data();
+        return { id: profSnap.id, ...raw, securityCode: '', qrToken: '' } as StudentTrackingProfile;
       }
 
       const statusKey = sanitizeId(`${norm}_${cleanedMobile}`);
@@ -781,20 +782,23 @@ export async function fetchTrackingProfileByApplicationNumber(
     const appKey = await buildAppProfileKey(norm);
     const appSnap = await getDoc(doc(db, 'studentTrackingProfiles', appKey));
     if (appSnap.exists()) {
-      return { id: appSnap.id, ...appSnap.data() } as StudentTrackingProfile;
+      const raw = appSnap.data();
+      return { id: appSnap.id, ...raw, securityCode: '', qrToken: '' } as StudentTrackingProfile;
     }
 
     // 3. Deterministic Student ID profile key
     const stuKey = await buildStudentProfileKey(norm);
     const stuSnap = await getDoc(doc(db, 'studentTrackingProfiles', stuKey));
     if (stuSnap.exists()) {
-      return { id: stuSnap.id, ...stuSnap.data() } as StudentTrackingProfile;
+      const raw = stuSnap.data();
+      return { id: stuSnap.id, ...raw, securityCode: '', qrToken: '' } as StudentTrackingProfile;
     }
 
     // 4. Direct raw document fetch fallback
     const directSnap = await getDoc(doc(db, 'studentTrackingProfiles', norm));
     if (directSnap.exists()) {
-      return { id: directSnap.id, ...directSnap.data() } as StudentTrackingProfile;
+      const raw = directSnap.data();
+      return { id: directSnap.id, ...raw, securityCode: '', qrToken: '' } as StudentTrackingProfile;
     }
 
     // 5. Attendance lookup index fallback for approved Student IDs
@@ -821,7 +825,6 @@ export async function fetchTrackingProfileByApplicationNumber(
           feeAmount: 0,
           paidAmount: 0,
           paymentStatus: 'PENDING',
-          qrToken: `ZOC:${match.studentId}`,
           photoUrl: match.photoUrl || '',
           photoDataUrl: match.photoDataUrl || '',
           submittedAt: null,
@@ -918,8 +921,9 @@ async function syncAdminTrackingRecords(payload: AdminTrackingSyncPayload): Prom
     feeAmount: Math.max(0, Math.round(payload.feeAmount)),
     paidAmount: Math.max(0, Math.round(payload.paidAmount)),
     paymentStatus: payload.paymentStatus,
-    securityCode: (payload.securityCode || '').slice(0, 4),
-    qrToken: (payload.qrToken || '').slice(0, 120),
+    // Strictly never publish ID card security codes or QR tokens to public tracking profiles
+    securityCode: '',
+    qrToken: '',
     photoUrl: (payload.photoUrl || '').slice(0, 2000),
     photoDataUrl: photoDataUrl.slice(0, 250000),
     remarks: (payload.remarks || '').slice(0, 500),
@@ -1079,7 +1083,15 @@ export async function syncMissingTrackingRecords(
           effectiveStudentId,
           data.admissionStage as AdmissionStage | undefined
         );
+        const hasLegacyIdCardSecrets =
+          Boolean(data.securityCode) ||
+          Boolean(data.qrToken) ||
+          Boolean(existingAppSnap.data()?.securityCode) ||
+          Boolean(existingAppSnap.data()?.qrToken) ||
+          Boolean(existingStuSnap?.data()?.securityCode) ||
+          Boolean(existingStuSnap?.data()?.qrToken);
         if (
+          !hasLegacyIdCardSecrets &&
           data.status === app.status &&
           data.admissionStage === expectedStage &&
           (data.studentId || '') === effectiveStudentId &&
@@ -3176,6 +3188,7 @@ export function subscribeTeacherCollections(
   teacherEmail: string,
   handlers: {
     onBatches: (items: BatchItem[]) => void;
+    onStudents?: (items: StudentRecord[]) => void;
     onTeacherBanners: (items: TeacherBannerItem[]) => void;
     onSettings: (settings: InstituteSettings) => void;
     onError?: (err: Error) => void;
@@ -3190,7 +3203,7 @@ export function subscribeTeacherCollections(
     }
   };
 
-  const unsubs = [
+  const unsubs: Array<() => void> = [
     onSnapshot(
       query(collection(db, 'batches'), where('active', '==', true)),
       (snap) => {
@@ -3223,6 +3236,26 @@ export function subscribeTeacherCollections(
       (err) => report(err, 'settings/main')
     ),
   ];
+
+  if (handlers.onStudents) {
+    const onStudents = handlers.onStudents;
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'students'),
+        (snap) => {
+          const items = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }) as StudentRecord)
+            .sort((a, b) => {
+              const ta = a.approvedAt?.toDate ? a.approvedAt.toDate().getTime() : 0;
+              const tb = b.approvedAt?.toDate ? b.approvedAt.toDate().getTime() : 0;
+              return tb - ta;
+            });
+          onStudents(items);
+        },
+        (err) => report(err, 'students')
+      )
+    );
+  }
 
   return () => {
     unsubs.forEach((u) => u());

@@ -529,8 +529,8 @@ service cloud.firestore {
         && isNonNegNumber(data.feeAmount, 500000)
         && isNonNegNumber(data.paidAmount, 500000)
         && (data.paymentStatus in ['PENDING', 'PARTIAL', 'PAID'])
-        && isOptionalString(data, 'securityCode', 4)
-        && isOptionalString(data, 'qrToken', 120)
+        && (!('securityCode' in data) || data.securityCode == '')
+        && (!('qrToken' in data) || data.qrToken == '')
         && isOptionalString(data, 'photoUrl', 2000)
         && isOptionalString(data, 'photoDataUrl', 250000)
         && isOptionalString(data, 'remarks', 500)
@@ -792,8 +792,8 @@ service cloud.firestore {
     }
 
     match /students/{studentId} {
-      allow get: if isValidId(studentId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(studentId) && (isAdmin() || isTeacher());
+      allow list: if isAdmin() || isTeacher();
       allow create: if isValidId(studentId)
         && isValidStudent(incoming())
         && incoming().studentId == studentId
@@ -900,7 +900,7 @@ service cloud.firestore {
     }
 
     match /privateMedia/{mediaId} {
-      allow get: if isValidId(mediaId) && isAdmin();
+      allow get: if isValidId(mediaId) && (isAdmin() || isTeacher());
       allow list: if isAdmin();
       allow create: if isValidId(mediaId) && isValidMediaBlob(incoming()) && incoming().createdAt == request.time;
       allow update: if false;

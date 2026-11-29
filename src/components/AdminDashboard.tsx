@@ -207,6 +207,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setBatches(list);
           setCollectionsLoaded((prev) => (prev.batches ? prev : { ...prev, batches: true }));
         },
+        onStudents: (list) => {
+          setStudents(list);
+          setCollectionsLoaded((prev) => (prev.students ? prev : { ...prev, students: true }));
+          setIdCardStudent((prev) =>
+            prev ? list.find((s) => s.studentId === prev.studentId) || prev : null
+          );
+        },
         onTeacherBanners: setTeacherBanners,
         onSettings: setSettings,
         onError: (err) => setSyncError(err.message),
@@ -267,12 +274,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Wait until BOTH applications AND students initial snapshots have arrived before backfilling tracking indexes
   useEffect(() => {
-    if (trackingBackfilledRef.current) return;
+    if (isTeacherOnly || trackingBackfilledRef.current) return;
     if (!collectionsLoaded.applications || !collectionsLoaded.students) return;
     if (applications.length === 0) return;
     trackingBackfilledRef.current = true;
     void syncMissingTrackingRecords(applications, students, settings.academicSession);
   }, [
+    isTeacherOnly,
     applications,
     students,
     settings.academicSession,
@@ -282,6 +290,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Wait until students, attendance, AND batches have ALL loaded so public attendance ledgers are never overwritten with empty records
   useEffect(() => {
+    if (isTeacherOnly) return;
     if (!collectionsLoaded.students || !collectionsLoaded.attendance || !collectionsLoaded.batches) {
       return;
     }
@@ -629,6 +638,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           id: 'teacherBanners',
           label: 'My Batches & Banners',
           icon: <Sparkles className="w-4 h-4" />,
+        },
+        {
+          id: 'students',
+          label: 'Students & ID Cards',
+          icon: <IdCard className="w-4 h-4" />,
         },
       ]
     : [
@@ -1598,34 +1612,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h1 className="font-display text-lg sm:text-xl font-bold text-gray-900">
-                    Approved Students ({filteredStudents.length})
+                    {isTeacherOnly
+                      ? `Students & ID Cards (${filteredStudents.length})`
+                      : `Approved Students (${filteredStudents.length})`}
                   </h1>
                   <p className="text-xs sm:text-sm text-gray-500">
-                    View ID cards, edit student details, suspend/reactivate, or export CSV.
+                    {isTeacherOnly
+                      ? 'View and download Front & Back Student ID Cards for approved students.'
+                      : 'View ID cards, edit student details, suspend/reactivate, or export CSV.'}
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsSubTab('idcard');
-                      setActiveTab('settings');
-                    }}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-700 text-xs font-semibold whitespace-nowrap cursor-pointer"
-                  >
-                    <IdCard className="w-4 h-4" />
-                    ID Card &amp; Teacher Profile
-                  </button>
-                  <button
-                    type="button"
-                    disabled={students.length === 0}
-                    onClick={() => exportStudentsCsv(students)}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white hover:bg-gray-50 border border-gray-200 disabled:opacity-40 text-gray-700 text-xs font-semibold whitespace-nowrap cursor-pointer"
-                  >
-                    <Download className="w-4 h-4 text-violet-600" />
-                    Export CSV
-                  </button>
-                </div>
+                {!isTeacherOnly && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsSubTab('idcard');
+                        setActiveTab('settings');
+                      }}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-700 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      <IdCard className="w-4 h-4" />
+                      ID Card &amp; Teacher Profile
+                    </button>
+                    <button
+                      type="button"
+                      disabled={students.length === 0}
+                      onClick={() => exportStudentsCsv(students)}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white hover:bg-gray-50 border border-gray-200 disabled:opacity-40 text-gray-700 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 text-violet-600" />
+                      Export CSV
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="app-card rounded-2xl p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -1678,7 +1698,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <th className="pb-2.5 font-medium">ID & Code</th>
                           <th className="pb-2.5 font-medium">Student</th>
                           <th className="pb-2.5 font-medium">Course & Batch</th>
-                          <th className="pb-2.5 font-medium">Fees</th>
+                          {!isTeacherOnly && <th className="pb-2.5 font-medium">Fees</th>}
                           <th className="pb-2.5 font-medium">Status</th>
                           <th className="pb-2.5 font-medium text-right">Actions</th>
                         </tr>
@@ -1704,23 +1724,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 {st.studentClass} · {st.batch}
                               </p>
                             </td>
-                            <td className="py-3 font-mono text-xs tabular-nums">
-                              <p className="text-gray-900">
-                                ₹{st.paidAmount.toLocaleString('en-IN')} / ₹
-                                {st.feeAmount.toLocaleString('en-IN')}
-                              </p>
-                              <p
-                                className={
-                                  st.paymentStatus === 'PAID'
-                                    ? 'text-emerald-600 font-semibold'
-                                    : st.paymentStatus === 'PARTIAL'
-                                    ? 'text-amber-600 font-semibold'
-                                    : 'text-red-600 font-semibold'
-                                }
-                              >
-                                {st.paymentStatus}
-                              </p>
-                            </td>
+                            {!isTeacherOnly && (
+                              <td className="py-3 font-mono text-xs tabular-nums">
+                                <p className="text-gray-900">
+                                  ₹{st.paidAmount.toLocaleString('en-IN')} / ₹
+                                  {st.feeAmount.toLocaleString('en-IN')}
+                                </p>
+                                <p
+                                  className={
+                                    st.paymentStatus === 'PAID'
+                                      ? 'text-emerald-600 font-semibold'
+                                      : st.paymentStatus === 'PARTIAL'
+                                      ? 'text-amber-600 font-semibold'
+                                      : 'text-red-600 font-semibold'
+                                  }
+                                >
+                                  {st.paymentStatus}
+                                </p>
+                              </td>
+                            )}
                             <td className="py-3">
                               <span
                                 className={`text-xs font-semibold uppercase ${
@@ -1739,38 +1761,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <IdCard className="w-3.5 h-3.5" />
                                 ID Card
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingStudent(st);
-                                  setEditStudentForm(st);
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold cursor-pointer"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void toggleStudentStatus(st)}
-                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                                  st.status === 'active'
-                                    ? 'bg-red-50 hover:bg-red-100 text-red-600'
-                                    : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
-                                }`}
-                              >
-                                {st.status === 'active' ? (
-                                  <>
-                                    <Ban className="w-3.5 h-3.5" />
-                                    Suspend
-                                  </>
-                                ) : (
-                                  <>
-                                    <ShieldCheck className="w-3.5 h-3.5" />
-                                    Activate
-                                  </>
-                                )}
-                              </button>
+                              {!isTeacherOnly && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingStudent(st);
+                                      setEditStudentForm(st);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold cursor-pointer"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void toggleStudentStatus(st)}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                      st.status === 'active'
+                                        ? 'bg-red-50 hover:bg-red-100 text-red-600'
+                                        : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
+                                    }`}
+                                  >
+                                    {st.status === 'active' ? (
+                                      <>
+                                        <Ban className="w-3.5 h-3.5" />
+                                        Suspend
+                                      </>
+                                    ) : (
+                                      <>
+                                        <ShieldCheck className="w-3.5 h-3.5" />
+                                        Activate
+                                      </>
+                                    )}
+                                  </button>
+                                </>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -1953,7 +1979,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </div>
 
       {/* Mobile Bottom Navigation Bar */}
-      {!isTeacherOnly && (
+      {isTeacherOnly ? (
+        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 backdrop-blur-sm border-t border-gray-200 grid grid-cols-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('teacherBanners')}
+            className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              activeTab === 'teacherBanners' ? 'text-violet-700' : 'text-gray-500'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Batches &amp; Banners</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('students')}
+            className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              activeTab === 'students' ? 'text-violet-700' : 'text-gray-500'
+            }`}
+          >
+            <IdCard className="w-4 h-4" />
+            <span>Students &amp; ID Cards</span>
+          </button>
+        </nav>
+      ) : (
         <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 backdrop-blur-sm border-t border-gray-200 grid grid-cols-5">
           {(
             [
@@ -2607,7 +2656,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           student={idCardStudent}
           settings={settings}
           onClose={() => setIdCardStudent(null)}
-          onRegenerateCode={handleRegenerateCode}
+          onRegenerateCode={isTeacherOnly ? undefined : handleRegenerateCode}
         />
       )}
     </div>

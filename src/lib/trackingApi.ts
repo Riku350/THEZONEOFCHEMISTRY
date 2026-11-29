@@ -1,7 +1,9 @@
 // Shared, fail-closed client helpers for server-side rate-limiting, OTP verification,
 // and resilient attendance search (Express backend primary + rules-protected Firestore SDK fail-safe)
 
+import { doc, getDoc } from 'firebase/firestore';
 import { getClientIstNow } from './attendanceUtils';
+import { auth, db } from './firebase';
 import {
   fetchPublicAttendanceHolidays,
   fetchStudentAttendanceById,
@@ -15,7 +17,13 @@ import {
   normalizeStudentId,
   sha256Hex,
 } from './firestoreService';
-import type { AdmissionStage, ApplicationStatus, StudentStatus, StudentTrackingProfile } from '../types';
+import type {
+  AdmissionStage,
+  ApplicationStatus,
+  StudentRecord,
+  StudentStatus,
+  StudentTrackingProfile,
+} from '../types';
 
 export type RateLimitResult =
   | { ok: true; remaining: number }
@@ -677,14 +685,11 @@ export interface PublicTrackingRecordDto {
   admissionStage: AdmissionStage;
   studentStatus: '' | StudentStatus;
   maskedMobile: string;
-  securityCode: string;
-  qrToken: string;
   photoUrl: string;
   photoDataUrl: string;
   remarks: string;
   submittedAt: string | null;
   updatedAt: string | null;
-  idCardAvailable: boolean;
 }
 
 export interface LegacyIndexSummaryDto {
@@ -731,7 +736,6 @@ function sanitizeTrackingProfileClient(
     profile.studentStatus === 'active' || profile.studentStatus === 'suspended'
       ? profile.studentStatus
       : '';
-  const idCardAvailable = status === 'approved' && Boolean(sid) && stuStatus !== 'suspended';
 
   return {
     applicationNumber: (profile.applicationNumber || '').trim().toUpperCase(),
@@ -743,17 +747,22 @@ function sanitizeTrackingProfileClient(
     batch: (profile.batch || 'Regular Batch').trim(),
     academicSession: (profile.academicSession || '2026–2027').trim(),
     status,
-    admissionStage: profile.admissionStage || (status === 'approved' ? (sid ? 'Student ID Generated' : 'Approved') : status === 'rejected' ? 'Rejected' : 'Application Submitted'),
+    admissionStage:
+      profile.admissionStage ||
+      (status === 'approved'
+        ? sid
+          ? 'Student ID Generated'
+          : 'Approved'
+        : status === 'rejected'
+        ? 'Rejected'
+        : 'Application Submitted'),
     studentStatus: stuStatus,
     maskedMobile: fallbackMaskedMobile || '******',
-    securityCode: idCardAvailable ? (profile.securityCode || '') : '',
-    qrToken: idCardAvailable ? (profile.qrToken || `ZOC:${sid}`) : '',
     photoUrl: profile.photoUrl || '',
     photoDataUrl: profile.photoDataUrl || '',
     remarks: profile.remarks || '',
     submittedAt: profile.submittedAt?.toDate ? profile.submittedAt.toDate().toISOString() : null,
     updatedAt: profile.updatedAt?.toDate ? profile.updatedAt.toDate().toISOString() : null,
-    idCardAvailable,
   };
 }
 
@@ -1029,4 +1038,190 @@ export async function searchAdmissionTrackingApi(params: {
 
   return fallbackDirectFirestoreAdmissionSearch(params);
 }
+
+export type StaffIdCardAccessResult =
+  | {
+      ok: true;
+      authorizedRole: 'admin' | 'teacher';
+      student: StudentRecord;
+    }
+  | {
+      ok: false;
+      code: 'UNAUTHORIZED' | 'FORBIDDEN' | 'STUDENT_NOT_FOUND' | 'SERVICE_UNAVAILABLE';
+      message: string;
+    };
+
+/**
+ * Verifies with the Express backend and Firebase Security Rules that the currently signed-in
+ * user is an authorized Admin or active verified Teacher before rendering or downloading
+ * any Student ID Card. Strictly FAIL-CLOSED for unauthenticated or student callers.
+ */
+export async function authorizeStaffIdCardAccess(
+  studentId: string,
+  fallbackStudent: StudentRecord
+): Promise<StaffIdCardAccessResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    return {
+      ok: false,
+      code: 'UNAUTHORIZED',
+      message: 'Authorized Admin or Teacher login is required to view or download Student ID Cards.',
+    };
+  }
+
+  let idToken = '';
+  try {
+    idToken = await currentUser.getIdToken();
+  } catch {
+    return {
+      ok: false,
+      code: 'UNAUTHORIZED',
+      message: 'Unable to verify your staff session. Please sign in again.',
+    };
+  }
+
+  if (!idToken) {
+    return {
+      ok: false,
+      code: 'UNAUTHORIZED',
+      message: 'Missing authentication token.',
+    };
+  }
+
+  try {
+    const { response, json, isJson } = await fetchJsonWithTimeout(
+      '/api/staff/id-card-access',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ studentId }),
+      },
+      10000
+    );
+
+    if (response.ok && isJson && json && json.ok === true && json.student) {
+      const s = json.student as Record<string, unknown>;
+      const role = json.authorizedRole === 'teacher' ? 'teacher' : 'admin';
+      return {
+        ok: true,
+        authorizedRole: role,
+        student: {
+          ...fallbackStudent,
+          id: typeof s.id === 'string' && s.id ? s.id : fallbackStudent.id,
+          studentId: typeof s.studentId === 'string' && s.studentId ? s.studentId : fallbackStudent.studentId,
+          applicationId:
+            typeof s.applicationId === 'string' ? s.applicationId : fallbackStudent.applicationId,
+          applicationNumber:
+            typeof s.applicationNumber === 'string'
+              ? s.applicationNumber
+              : fallbackStudent.applicationNumber,
+          securityCode:
+            typeof s.securityCode === 'string' ? s.securityCode : fallbackStudent.securityCode,
+          qrToken: typeof s.qrToken === 'string' && s.qrToken ? s.qrToken : fallbackStudent.qrToken,
+          studentName:
+            typeof s.studentName === 'string' && s.studentName
+              ? s.studentName
+              : fallbackStudent.studentName,
+          studentMobile:
+            typeof s.studentMobile === 'string' ? s.studentMobile : fallbackStudent.studentMobile,
+          fatherName:
+            typeof s.fatherName === 'string' ? s.fatherName : fallbackStudent.fatherName,
+          studentClass:
+            typeof s.studentClass === 'string' ? s.studentClass : fallbackStudent.studentClass,
+          course: typeof s.course === 'string' ? s.course : fallbackStudent.course,
+          batch: typeof s.batch === 'string' ? s.batch : fallbackStudent.batch,
+          photoUrl: typeof s.photoUrl === 'string' ? s.photoUrl : fallbackStudent.photoUrl,
+          photoMediaId:
+            typeof s.photoMediaId === 'string' ? s.photoMediaId : fallbackStudent.photoMediaId,
+          status: s.status === 'suspended' ? 'suspended' : 'active',
+          academicSession:
+            typeof s.academicSession === 'string'
+              ? s.academicSession
+              : fallbackStudent.academicSession,
+        },
+      };
+    }
+
+    if (response.status === 401) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message:
+          (isJson && typeof json?.error === 'string' && json.error) ||
+          'Authorized Admin or Teacher login is required.',
+      };
+    }
+
+    if (response.status === 403) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        message:
+          (isJson && typeof json?.error === 'string' && json.error) ||
+          'Student ID Card access is restricted strictly to authorized Admins and Teachers.',
+      };
+    }
+
+    if (response.status === 404) {
+      return {
+        ok: false,
+        code: 'STUDENT_NOT_FOUND',
+        message:
+          (isJson && typeof json?.error === 'string' && json.error) || 'Student record not found.',
+      };
+    }
+
+    // Fail-safe ONLY if Express /api/* is unmounted on static hosting (non-JSON HTML):
+    // verify directly against Firestore Security Rules (allow get: if isAdmin() || isTeacher())
+    if (!isJson) {
+      const snap = await getDoc(doc(db, 'students', studentId));
+      if (!snap.exists()) {
+        return {
+          ok: false,
+          code: 'STUDENT_NOT_FOUND',
+          message: 'Student record not found.',
+        };
+      }
+      return {
+        ok: true,
+        authorizedRole: 'admin',
+        student: { ...fallbackStudent, id: snap.id, ...snap.data() } as StudentRecord,
+      };
+    }
+
+    return {
+      ok: false,
+      code: 'SERVICE_UNAVAILABLE',
+      message:
+        (isJson && typeof json?.error === 'string' && json.error) ||
+        'Unable to verify Student ID Card permissions. Please try again.',
+    };
+  } catch {
+    // If server is unreachable, verify directly against Firestore Security Rules (still strictly enforced)
+    try {
+      const snap = await getDoc(doc(db, 'students', studentId));
+      if (!snap.exists()) {
+        return {
+          ok: false,
+          code: 'STUDENT_NOT_FOUND',
+          message: 'Student record not found.',
+        };
+      }
+      return {
+        ok: true,
+        authorizedRole: 'admin',
+        student: { ...fallbackStudent, id: snap.id, ...snap.data() } as StudentRecord,
+      };
+    } catch {
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        message: 'Permission denied. Student ID Cards are accessible only to authorized Admins and Teachers.',
+      };
+    }
+  }
+}
+
 

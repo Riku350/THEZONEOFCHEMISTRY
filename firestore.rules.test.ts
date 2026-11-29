@@ -273,8 +273,41 @@ export const DIRTY_DOZEN_CASES: AdversarialPayloadCase[] = [
     payload: { bannerSliderIntervalSec: 0 },
     expectedResult: 'PERMISSION_DENIED',
     enforcedBy: 'data.bannerSliderIntervalSec >= 2 && data.bannerSliderIntervalSec <= 30'
+  },
+  {
+    id: 25,
+    name: 'ID Card Secret Exposure in Public Tracking Profile',
+    collection: 'studentTrackingProfiles',
+    operation: 'update',
+    auth: { uid: 'owner-uid', email: 'rikudatabackup@gmail.com', email_verified: true },
+    docId: 'app_abcdef1234',
+    payload: { securityCode: '4821', qrToken: 'ZOC:ZOC-2026-482190' },
+    expectedResult: 'PERMISSION_DENIED',
+    enforcedBy: 'isValidStudentTrackingProfile() forbids non-empty securityCode and qrToken'
+  },
+  {
+    id: 26,
+    name: 'Teacher Unauthorized Student Record Mutation',
+    collection: 'students',
+    operation: 'update',
+    auth: { uid: 'teacher-uid', email: 'teacher@zoc.edu', email_verified: true },
+    docId: 'ZOC-2026-482190',
+    payload: { status: 'suspended' },
+    expectedResult: 'PERMISSION_DENIED',
+    enforcedBy: 'students allow update: if ... && isAdmin()'
+  },
+  {
+    id: 27,
+    name: 'Student / Unverified Caller Reading Student ID Card Record',
+    collection: 'students',
+    operation: 'get',
+    auth: { uid: 'student-uid', email: 'student@example.com', email_verified: true },
+    docId: 'ZOC-2026-482190',
+    expectedResult: 'PERMISSION_DENIED',
+    enforcedBy: 'students allow get: if isValidId(studentId) && (isAdmin() || isTeacher())'
   }
 ];
+
 
 
 

@@ -1,10 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   ChevronRight,
   Clock,
-  Download,
   FileText,
   Hash,
   IdCard,
@@ -21,15 +20,13 @@ import {
   normalizeIndianMobile,
   normalizeStudentId,
 } from '../lib/firestoreService';
-import { downloadIdCardPdf } from '../lib/idCardRenderer';
 import {
   AdmissionSearchMode,
   LegacyIndexSummaryDto,
   PublicTrackingRecordDto,
   searchAdmissionTrackingApi,
 } from '../lib/trackingApi';
-import { AdmissionStage, InstituteSettings, StudentRecord } from '../types';
-import { DigitalIdCardModal } from './DigitalIdCardModal';
+import { AdmissionStage, InstituteSettings } from '../types';
 
 interface TrackMyAdmissionProps {
   settings: InstituteSettings;
@@ -72,32 +69,6 @@ function getStageColorClasses(stage: AdmissionStage): string {
   }
 }
 
-function buildStudentRecordForIdCard(profile: PublicTrackingRecordDto): StudentRecord {
-  const safeStudentId = profile.studentId || profile.applicationNumber;
-  return {
-    id: safeStudentId,
-    studentId: safeStudentId,
-    applicationId: profile.applicationNumber,
-    applicationNumber: profile.applicationNumber,
-    securityCode: profile.securityCode || '0000',
-    qrToken: profile.qrToken || `ZOC:${safeStudentId}`,
-    studentName: profile.studentName,
-    studentMobile: profile.maskedMobile || '—',
-    fatherName: profile.fatherName,
-    studentClass: profile.studentClass,
-    course: profile.course,
-    batch: profile.batch,
-    photoUrl: profile.photoUrl || profile.photoDataUrl || '',
-    feeAmount: 0,
-    paidAmount: 0,
-    paymentStatus: 'PENDING',
-    status: profile.studentStatus === 'suspended' ? 'suspended' : 'active',
-    academicSession: profile.academicSession || '2026–2027',
-    approvedAt: null,
-    updatedAt: null,
-  };
-}
-
 export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
   settings,
   compact = false,
@@ -121,10 +92,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
   const [legacyMobileInput, setLegacyMobileInput] = useState('');
   const [unlockingLegacy, setUnlockingLegacy] = useState(false);
 
-  // ID Card preview & PDF download state
-  const [showIdCardModal, setShowIdCardModal] = useState(false);
-  const [downloadingPdf, setDownloadingPdf] = useState(false);
-
   useEffect(() => {
     if (rateLimitCountdown <= 0) return;
     const t = window.setInterval(() => {
@@ -141,7 +108,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
     setSelectedRecord(null);
     setLegacySummary(null);
     setLegacyMobileInput('');
-    setShowIdCardModal(false);
   };
 
   const handleModeSwitch = (nextMode: AdmissionSearchMode) => {
@@ -254,21 +220,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
       setErrorMsg('Temporary Server Error. Please try again in a moment.');
     } finally {
       setUnlockingLegacy(false);
-    }
-  };
-
-  const idCardStudent = useMemo(() => {
-    if (!selectedRecord || !selectedRecord.idCardAvailable) return null;
-    return buildStudentRecordForIdCard(selectedRecord);
-  }, [selectedRecord]);
-
-  const handleDownloadPdfDirect = async () => {
-    if (!idCardStudent || downloadingPdf) return;
-    setDownloadingPdf(true);
-    try {
-      await downloadIdCardPdf(idCardStudent, settings);
-    } finally {
-      setDownloadingPdf(false);
     }
   };
 
@@ -433,7 +384,7 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
               {records.length} Admissions Linked to {maskedMobileLabel || 'Registered Mobile'}
             </p>
             <p className="text-xs text-gray-500 mt-0.5">
-              Select a student admission record below to view full status and ID card download.
+              Select a student admission record below to view full admission details and application status.
             </p>
           </div>
           <div className="space-y-2">
@@ -511,7 +462,7 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
                   <span className="font-mono font-semibold text-gray-800">
                     {legacySummary.maskedMobile.slice(-4)}
                   </span>{' '}
-                  to load your full student admission profile and ID Card.
+                  to load your student admission record and application status.
                 </p>
               </div>
               <div className="flex flex-col sm:flex-row gap-2">
@@ -754,59 +705,21 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
               </div>
             )}
 
-            {/* Official Student ID Card Download Actions (Unlocked when Approved & Generated) */}
-            {idCardStudent ? (
-              <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setShowIdCardModal(true)}
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs sm:text-sm font-semibold tracking-wide transition-colors cursor-pointer"
-                >
-                  <IdCard className="w-4 h-4" />
-                  VIEW ID CARD
-                </button>
-                <button
-                  type="button"
-                  disabled={downloadingPdf}
-                  onClick={() => void handleDownloadPdfDirect()}
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white hover:bg-violet-50 border border-violet-200 text-violet-700 text-xs sm:text-sm font-semibold tracking-wide transition-colors disabled:opacity-60 cursor-pointer"
-                >
-                  {downloadingPdf ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      PREPARING ID PDF...
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-4 h-4" />
-                      DOWNLOAD ID CARD PDF
-                    </>
-                  )}
-                </button>
-              </div>
-            ) : (
-              <div className="rounded-xl bg-violet-50/60 border border-violet-100 p-3.5 flex items-start gap-2.5 text-xs text-violet-900">
-                <FileText className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" />
-                <span>
-                  {selectedRecord.status === 'rejected'
-                    ? 'This application was not approved. Please contact the institute desk for assistance.'
-                    : selectedRecord.status === 'pending'
-                    ? 'Application Pending. Your official Student ID Card will unlock here automatically once approved by administration.'
-                    : 'Student ID Not Generated Yet. Please check again shortly or contact the institute office.'}
-                </span>
-              </div>
-            )}
+            {/* Admission Status Notice (Student ID Cards are restricted strictly to Admin & Teacher Dashboard) */}
+            <div className="rounded-xl bg-violet-50/60 border border-violet-100 p-3.5 flex items-start gap-2.5 text-xs text-violet-900">
+              <FileText className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" />
+              <span>
+                {selectedRecord.status === 'rejected'
+                  ? 'This application was not approved. Please contact the institute desk for assistance.'
+                  : selectedRecord.status === 'pending'
+                  ? 'Application Pending. Your admission status will update here automatically once reviewed by administration.'
+                  : selectedRecord.studentId
+                  ? 'Admission Verified. Official Student ID Cards are issued and managed exclusively through the Institute Administration and authorized Teachers.'
+                  : 'Student ID Not Generated Yet. Please check again shortly or contact the institute office.'}
+              </span>
+            </div>
           </div>
         </div>
-      )}
-
-      {/* Official Digital ID Card Modal (Read-Only for Student) */}
-      {showIdCardModal && idCardStudent && (
-        <DigitalIdCardModal
-          student={idCardStudent}
-          settings={settings}
-          onClose={() => setShowIdCardModal(false)}
-        />
       )}
     </section>
   );

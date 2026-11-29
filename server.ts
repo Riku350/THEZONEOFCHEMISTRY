@@ -254,14 +254,11 @@ interface SanitizedPublicTrackingRecord {
     | 'Student ID Generated';
   studentStatus: '' | 'active' | 'suspended';
   maskedMobile: string;
-  securityCode: string;
-  qrToken: string;
   photoUrl: string;
   photoDataUrl: string;
   remarks: string;
   submittedAt: string | null;
   updatedAt: string | null;
-  idCardAvailable: boolean;
 }
 
 function sanitizePublicTrackingRecord(
@@ -304,8 +301,6 @@ function sanitizePublicTrackingRecord(
   const studentStatus: '' | 'active' | 'suspended' =
     rawStuStatus === 'active' || rawStuStatus === 'suspended' ? rawStuStatus : '';
 
-  const idCardAvailable = status === 'approved' && Boolean(studentId) && studentStatus !== 'suspended';
-
   return {
     applicationNumber,
     studentId,
@@ -340,16 +335,6 @@ function sanitizePublicTrackingRecord(
       typeof raw.maskedMobile === 'string' && raw.maskedMobile.trim().length > 0
         ? raw.maskedMobile.trim().slice(0, 20)
         : fallbackMaskedMobile || '******',
-    securityCode:
-      idCardAvailable && typeof raw.securityCode === 'string'
-        ? raw.securityCode.trim().slice(0, 4)
-        : '',
-    qrToken:
-      idCardAvailable && typeof raw.qrToken === 'string' && raw.qrToken.trim().length > 0
-        ? raw.qrToken.trim().slice(0, 120)
-        : idCardAvailable
-        ? `ZOC:${studentId}`
-        : '',
     photoUrl: typeof raw.photoUrl === 'string' ? raw.photoUrl.trim().slice(0, 2000) : '',
     photoDataUrl:
       typeof raw.photoDataUrl === 'string' && raw.photoDataUrl.startsWith('data:image/')
@@ -358,7 +343,6 @@ function sanitizePublicTrackingRecord(
     remarks: typeof raw.remarks === 'string' ? raw.remarks.trim().slice(0, 500) : '',
     submittedAt: typeof raw.submittedAt === 'string' ? raw.submittedAt : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
-    idCardAvailable,
   };
 }
 
@@ -441,7 +425,6 @@ async function resolveTrackingProfileServer(params: {
             admissionStage: 'Student ID Generated',
             studentStatus: 'active',
             maskedMobile: match.maskedMobile || fallbackMask,
-            qrToken: `ZOC:${stuId}`,
             photoUrl: match.photoUrl || '',
             photoDataUrl: match.photoDataUrl || '',
           },
@@ -514,6 +497,100 @@ async function verifyAdminBearerToken(
     return { ok: false, status: 403, error: 'Administrator privileges are required.' };
   } catch (err) {
     console.error('[admin-auth] Token verification error:', err instanceof Error ? err.message : err);
+    return { ok: false, status: 503, error: 'Authentication verification temporarily unavailable.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyStaffBearerToken(
+  authHeader: string | undefined
+): Promise<
+  | { ok: true; uid: string; email: string; role: 'admin' | 'teacher'; idToken: string }
+  | { ok: false; status: number; error: string }
+> {
+  if (!FIREBASE_CONFIG) {
+    return { ok: false, status: 503, error: 'Firebase configuration missing on server.' };
+  }
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Authorized Admin or Teacher login is required.' };
+  }
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  if (!idToken || idToken.length < 20) {
+    return { ok: false, status: 401, error: 'Invalid authorization token.' };
+  }
+
+  const lookupUrl = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+    FIREBASE_CONFIG.apiKey
+  )}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(lookupUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ idToken }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: 401, error: 'Invalid or expired Firebase session token.' };
+    }
+    const json = (await res.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = Array.isArray(json.users) ? json.users[0] : null;
+    if (!user?.localId || !user.email || !user.emailVerified) {
+      return { ok: false, status: 403, error: 'Verified Admin or Teacher account is required.' };
+    }
+
+    const lowerEmail = user.email.toLowerCase();
+    if (lowerEmail === OWNER_ADMIN_EMAIL_SERVER.toLowerCase()) {
+      return { ok: true, uid: user.localId, email: user.email, role: 'admin', idToken };
+    }
+
+    const dbId = encodeURIComponent(FIREBASE_CONFIG.firestoreDatabaseId || '(default)');
+    const baseDocsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_CONFIG.projectId
+    )}/databases/${dbId}/documents`;
+
+    // 1. Check /admins/{uid}
+    const adminRes = await fetch(`${baseDocsUrl}/admins/${encodeURIComponent(user.localId)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}`, Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (adminRes.ok) {
+      return { ok: true, uid: user.localId, email: user.email, role: 'admin', idToken };
+    }
+
+    // 2. Check active teacher in /teachers/{uid} or /teachers/t_{normalizedEmail}
+    const teacherEmailDocId = `t_${lowerEmail.replace(/[^a-z0-9]/g, '_').slice(0, 100)}`;
+    const candidateTeacherIds = [user.localId, teacherEmailDocId];
+    for (const tid of candidateTeacherIds) {
+      const tRes = await fetch(`${baseDocsUrl}/teachers/${encodeURIComponent(tid)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${idToken}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (tRes.ok) {
+        const tJson = (await tRes.json()) as {
+          name?: string;
+          fields?: Record<string, FirestoreRestValue>;
+        };
+        const decoded = decodeFirestoreDocument(tJson);
+        if (decoded.data.active === true) {
+          return { ok: true, uid: user.localId, email: user.email, role: 'teacher', idToken };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      status: 403,
+      error: 'Student ID Card access is restricted strictly to authorized Admins and Teachers.',
+    };
+  } catch (err) {
+    console.error('[staff-auth] Token verification error:', err instanceof Error ? err.message : err);
     return { ok: false, status: 503, error: 'Authentication verification temporarily unavailable.' };
   } finally {
     clearTimeout(timer);
@@ -647,6 +724,160 @@ async function queryCloudMonitoringMetric(params: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function parseQuotaUnitToBytes(value: number, unitRaw: string): number | null {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  // Ignore GCP unlimited quota sentinels (e.g. -1 or 2^63-1 / >= 1e17)
+  if (value >= 1e17) return null;
+  const u = (unitRaw || '').toLowerCase();
+  if (u.includes('gib') || u.includes('giby')) return Math.round(value * 1024 * 1024 * 1024);
+  if (u.includes('gb') || u.includes('gby')) return Math.round(value * 1000 * 1000 * 1000);
+  if (u.includes('mib') || u.includes('miby')) return Math.round(value * 1024 * 1024);
+  if (u.includes('mb') || u.includes('mby')) return Math.round(value * 1000 * 1000);
+  if (u.includes('kib') || u.includes('kiby')) return Math.round(value * 1024);
+  if (u.includes('kb') || u.includes('kby')) return Math.round(value * 1000);
+  if (u === 'by' || u === 'byte' || u === 'bytes' || u.includes('by/')) return Math.round(value);
+  return null;
+}
+
+/**
+ * Automatically retrieves verified Firebase Storage quota capacity from official
+ * Google Cloud Monitoring Quota API and Google Cloud Service Usage Consumer Quota API.
+ * Returns null if no finite verified capacity is available (e.g. pay-as-you-go unlimited
+ * quota or Monitoring/Service Usage APIs unavailable). Never hardcodes or invents a limit.
+ */
+async function queryVerifiedStorageQuotaFromGoogleCloud(
+  projectId: string,
+  accessToken: string
+): Promise<{ verifiedCapacityBytes: number | null; capacitySource: string | null }> {
+  // 1. Attempt Google Cloud Monitoring Quota Limit timeSeries (serviceruntime.googleapis.com/quota/limit)
+  const now = new Date();
+  const endIso = now.toISOString();
+  const startIso = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+  for (const serviceName of ['firebasestorage.googleapis.com', 'storage.googleapis.com']) {
+    const qs = new URLSearchParams({
+      filter: `metric.type="serviceruntime.googleapis.com/quota/limit" AND resource.type="consumer_quota" AND resource.labels.service="${serviceName}"`,
+      'interval.startTime': startIso,
+      'interval.endTime': endIso,
+    });
+    const url = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(
+      projectId
+    )}/timeSeries?${qs.toString()}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          timeSeries?: Array<{
+            metric?: { labels?: Record<string, string> };
+            unit?: string;
+            points?: CloudMonitoringSeriesPoint[];
+          }>;
+        };
+        const seriesList = Array.isArray(json.timeSeries) ? json.timeSeries : [];
+        for (const s of seriesList) {
+          const quotaMetric = (s.metric?.labels?.quota_metric || '').toLowerCase();
+          const limitName = (s.metric?.labels?.limit_name || '').toLowerCase();
+          const unit = (s.unit || '').toLowerCase();
+          const isStorageCapacityMetric =
+            (quotaMetric.includes('storage') || limitName.includes('storage')) &&
+            (quotaMetric.includes('byte') ||
+              limitName.includes('byte') ||
+              limitName.includes('gb') ||
+              unit.includes('by'));
+          if (!isStorageCapacityMetric) continue;
+
+          const latestPoint = Array.isArray(s.points) ? s.points[0] : undefined;
+          const rawVal =
+            latestPoint?.value?.int64Value !== undefined
+              ? Number(latestPoint.value.int64Value)
+              : latestPoint?.value?.doubleValue !== undefined
+              ? Number(latestPoint.value.doubleValue)
+              : NaN;
+          const bytes = parseQuotaUnitToBytes(rawVal, unit || (limitName.includes('gb') ? 'gb' : 'by'));
+          if (bytes && bytes > 0) {
+            return {
+              verifiedCapacityBytes: bytes,
+              capacitySource: `Google Cloud Monitoring Quota API (${serviceName})`,
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through to Service Usage Quota API
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 2. Attempt Google Cloud Service Usage Consumer Quota API (v1beta1)
+  for (const serviceName of ['firebasestorage.googleapis.com', 'storage.googleapis.com']) {
+    const url = `https://serviceusage.googleapis.com/v1beta1/projects/${encodeURIComponent(
+      projectId
+    )}/services/${encodeURIComponent(serviceName)}/consumerQuotaMetrics`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        metrics?: Array<{
+          metric?: string;
+          displayName?: string;
+          unit?: string;
+          consumerQuotaLimits?: Array<{
+            metric?: string;
+            unit?: string;
+            quotaBuckets?: Array<{
+              effectiveLimit?: string | number;
+              defaultLimit?: string | number;
+            }>;
+          }>;
+        }>;
+      };
+      const metrics = Array.isArray(json.metrics) ? json.metrics : [];
+      for (const m of metrics) {
+        const mName = `${m.metric || ''} ${m.displayName || ''}`.toLowerCase();
+        const isStorageCapacity =
+          (mName.includes('storage') || mName.includes('stored')) &&
+          (mName.includes('byte') || mName.includes('gb') || (m.unit || '').toLowerCase().includes('by'));
+        if (!isStorageCapacity) continue;
+
+        const limits = Array.isArray(m.consumerQuotaLimits) ? m.consumerQuotaLimits : [];
+        for (const lim of limits) {
+          const limUnit = lim.unit || m.unit || '';
+          const buckets = Array.isArray(lim.quotaBuckets) ? lim.quotaBuckets : [];
+          for (const bucket of buckets) {
+            const rawLim = Number(bucket.effectiveLimit ?? bucket.defaultLimit ?? NaN);
+            const bytes = parseQuotaUnitToBytes(rawLim, limUnit);
+            if (bytes && bytes > 0) {
+              return {
+                verifiedCapacityBytes: bytes,
+                capacitySource: `Google Cloud Service Usage Quota API (${serviceName})`,
+              };
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore and try next service
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { verifiedCapacityBytes: null, capacitySource: null };
 }
 
 function sanitizeDocKeySegment(raw: string): string {
@@ -1519,6 +1750,130 @@ async function startServer(): Promise<void> {
   });
 
   // -------------------------------------------------------------------------
+  // 2b. Staff-Only Authorized Student ID Card Access Endpoint (Admin & Teacher Only)
+  // -------------------------------------------------------------------------
+  app.post('/api/staff/id-card-access', async (req: Request, res: Response) => {
+    const authCheck = await verifyStaffBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({
+        ok: false,
+        code:
+          authCheck.status === 401
+            ? 'UNAUTHORIZED'
+            : authCheck.status === 403
+            ? 'FORBIDDEN'
+            : 'SERVICE_UNAVAILABLE',
+        error: authCheck.error,
+      });
+      return;
+    }
+
+    const idCheck = normalizeStudentIdServer(req.body?.studentId);
+    if (!idCheck.ok) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_STUDENT_ID',
+        error: idCheck.error,
+      });
+      return;
+    }
+
+    if (!FIREBASE_CONFIG) {
+      res.status(503).json({
+        ok: false,
+        code: 'CONFIG_MISSING',
+        error: 'Firebase configuration is unavailable.',
+      });
+      return;
+    }
+
+    const dbId = encodeURIComponent(FIREBASE_CONFIG.firestoreDatabaseId || '(default)');
+    const stuUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_CONFIG.projectId
+    )}/databases/${dbId}/documents/students/${encodeURIComponent(idCheck.studentId)}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      // Forward the caller's own verified Firebase ID token so Firestore Security Rules also enforce Admin/Teacher access
+      const stuRes = await fetch(stuUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${authCheck.idToken}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+
+      if (stuRes.status === 404) {
+        res.status(404).json({
+          ok: false,
+          code: 'STUDENT_NOT_FOUND',
+          error: 'Student record not found.',
+        });
+        return;
+      }
+
+      if (stuRes.status === 401 || stuRes.status === 403) {
+        res.status(403).json({
+          ok: false,
+          code: 'FORBIDDEN',
+          error: 'Permission denied by Firebase Security Rules. Admin or active Teacher access required.',
+        });
+        return;
+      }
+
+      if (!stuRes.ok) {
+        res.status(503).json({
+          ok: false,
+          code: 'SERVICE_UNAVAILABLE',
+          error: 'Unable to load authorized student record. Please try again.',
+        });
+        return;
+      }
+
+      const rawDoc = (await stuRes.json()) as {
+        name?: string;
+        fields?: Record<string, FirestoreRestValue>;
+      };
+      const decoded = decodeFirestoreDocument(rawDoc);
+      const d = decoded.data;
+
+      res.json({
+        ok: true,
+        authorizedRole: authCheck.role,
+        student: {
+          id: decoded.id || idCheck.studentId,
+          studentId: typeof d.studentId === 'string' ? d.studentId : idCheck.studentId,
+          applicationId: typeof d.applicationId === 'string' ? d.applicationId : '',
+          applicationNumber: typeof d.applicationNumber === 'string' ? d.applicationNumber : '',
+          securityCode: typeof d.securityCode === 'string' ? d.securityCode : '',
+          qrToken: typeof d.qrToken === 'string' ? d.qrToken : `ZOC:${idCheck.studentId}`,
+          studentName: typeof d.studentName === 'string' ? d.studentName : 'Student',
+          studentMobile: typeof d.studentMobile === 'string' ? d.studentMobile : '',
+          fatherName: typeof d.fatherName === 'string' ? d.fatherName : '',
+          studentClass: typeof d.studentClass === 'string' ? d.studentClass : '',
+          course: typeof d.course === 'string' ? d.course : '',
+          batch: typeof d.batch === 'string' ? d.batch : '',
+          photoUrl: typeof d.photoUrl === 'string' ? d.photoUrl : '',
+          photoMediaId: typeof d.photoMediaId === 'string' ? d.photoMediaId : '',
+          status: d.status === 'suspended' ? 'suspended' : 'active',
+          academicSession: typeof d.academicSession === 'string' ? d.academicSession : '2026–2027',
+        },
+      });
+    } catch (err) {
+      console.error('[staff-id-card] fetch error:', err instanceof Error ? err.message : err);
+      res.status(503).json({
+        ok: false,
+        code: 'SERVICE_UNAVAILABLE',
+        error: 'Temporary Server Error while verifying ID card permissions.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // 3. Admin-Only Live Firebase / Cloud Monitoring Metrics Endpoint
   // -------------------------------------------------------------------------
   app.post('/api/admin/monitoring', async (req: Request, res: Response) => {
@@ -1541,18 +1896,12 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const rawCap = process.env.STORAGE_CAPACITY_BYTES;
-    const parsedCap = rawCap ? Number(rawCap) : NaN;
-    const configuredCapacityBytes =
-      Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
-
     const syncedAt = new Date().toISOString();
     const gcpToken = await fetchGcpMetadataAccessToken();
 
     const requiredSetup = [
-      'Enable Cloud Monitoring API (monitoring.googleapis.com) in Google Cloud Console for this project.',
-      'Grant IAM role "Monitoring Viewer" (roles/monitoring.viewer) to the Cloud Run runtime service account.',
-      'Optional: Set STORAGE_CAPACITY_BYTES environment variable if your billing plan enforces a fixed storage cap.',
+      'Enable Cloud Monitoring API (monitoring.googleapis.com) and Service Usage API (serviceusage.googleapis.com) in Google Cloud Console for this project.',
+      'Grant IAM roles "Monitoring Viewer" (roles/monitoring.viewer) and "Service Usage Viewer" (roles/serviceusage.serviceUsageViewer) to the Cloud Run runtime service account.',
     ];
 
     if (!gcpToken) {
@@ -1562,7 +1911,8 @@ async function startServer(): Promise<void> {
         databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
         storageBucket: FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`,
         syncedAt,
-        configuredCapacityBytes,
+        verifiedCapacityBytes: null,
+        capacitySource: null,
         cloudMonitoringAvailable: false,
         cloudMonitoringReason:
           'Google Cloud Monitoring OAuth credentials are not exposed in this runtime environment. Live Firestore document counts and Storage file metadata remain active via Firebase Admin session.',
@@ -1587,6 +1937,7 @@ async function startServer(): Promise<void> {
       deletes30d,
       gcsBytes,
       gcsObjects,
+      quotaCheck,
     ] = await Promise.all([
       queryCloudMonitoringMetric({
         projectId: FIREBASE_CONFIG.projectId,
@@ -1660,6 +2011,7 @@ async function startServer(): Promise<void> {
         alignmentPeriodSeconds: 86400,
         aligner: 'ALIGN_MEAN',
       }),
+      queryVerifiedStorageQuotaFromGoogleCloud(FIREBASE_CONFIG.projectId, gcpToken),
     ]);
 
     const firestoreAnyOk = reads24h.ok || writes24h.ok || deletes24h.ok || reads30d.ok;
@@ -1675,7 +2027,8 @@ async function startServer(): Promise<void> {
         databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
         storageBucket: FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`,
         syncedAt,
-        configuredCapacityBytes,
+        verifiedCapacityBytes: quotaCheck.verifiedCapacityBytes,
+        capacitySource: quotaCheck.capacitySource,
         cloudMonitoringAvailable: false,
         cloudMonitoringReason: firstErr,
         requiredSetup,
@@ -1691,7 +2044,8 @@ async function startServer(): Promise<void> {
       databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
       storageBucket: FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`,
       syncedAt,
-      configuredCapacityBytes,
+      verifiedCapacityBytes: quotaCheck.verifiedCapacityBytes,
+      capacitySource: quotaCheck.capacitySource,
       cloudMonitoringAvailable: true,
       cloudMonitoringReason: '',
       requiredSetup: [],

@@ -277,12 +277,12 @@ export const AdminStorageMonitor: React.FC<AdminStorageMonitorProps> = ({
   }, [audit]);
 
   const capacityUsedPct = useMemo(() => {
-    if (!audit || !audit.configuredCapacityBytes || audit.configuredCapacityBytes <= 0) {
+    if (!audit || audit.verifiedCapacityBytes === null || audit.verifiedCapacityBytes <= 0) {
       return null;
     }
     return Math.min(
       100,
-      Number(((audit.combinedMediaBytes / audit.configuredCapacityBytes) * 100).toFixed(2))
+      Number(((audit.combinedMediaBytes / audit.verifiedCapacityBytes) * 100).toFixed(2))
     );
   }, [audit]);
 
@@ -448,49 +448,61 @@ export const AdminStorageMonitor: React.FC<AdminStorageMonitorProps> = ({
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
                   Storage Capacity / Quota
                 </p>
-                {audit.configuredCapacityBytes && capacityUsedPct !== null ? (
+                {audit.verifiedCapacityBytes !== null &&
+                audit.verifiedCapacityBytes > 0 &&
+                capacityUsedPct !== null ? (
                   <>
                     <p className="font-mono text-xl font-bold text-gray-900 mt-1 tabular-nums">
                       {capacityUsedPct}% Used
                     </p>
                     <p className="font-mono text-[11px] text-gray-600 mt-0.5 tabular-nums">
                       Remaining:{' '}
-                      {formatBytes(Math.max(0, audit.configuredCapacityBytes - audit.combinedMediaBytes))}{' '}
-                      / {formatBytes(audit.configuredCapacityBytes)}
+                      {formatBytes(Math.max(0, audit.verifiedCapacityBytes - audit.combinedMediaBytes))}{' '}
+                      / {formatBytes(audit.verifiedCapacityBytes)}
                     </p>
                   </>
                 ) : (
                   <>
                     <p className="text-sm font-bold text-gray-900 mt-1">
-                      Quota-based
+                      Total Capacity: Not Available
                     </p>
                     <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">
-                      No fixed capacity cap configured. Remaining space is not assumed or invented.
+                      Verified Google Cloud Storage quota is unavailable. Usage percentage and remaining space are not estimated.
                     </p>
                   </>
                 )}
               </div>
             </div>
 
-            {/* Verified Capacity Progress Bar (Shown ONLY if real capacity env is configured) */}
-            {audit.configuredCapacityBytes && capacityUsedPct !== null && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-gray-700">Verified Configured Storage Capacity</span>
-                  <span className="font-mono text-violet-700 font-semibold tabular-nums">
-                    {formatBytes(audit.combinedMediaBytes)} / {formatBytes(audit.configuredCapacityBytes)} ({capacityUsedPct}%)
-                  </span>
+            {/* Verified Capacity Progress Bar (Rendered ONLY when actual verified quota is returned by Google Cloud APIs) */}
+            {audit.verifiedCapacityBytes !== null &&
+              audit.verifiedCapacityBytes > 0 &&
+              capacityUsedPct !== null && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-gray-700">
+                      Verified Firebase Storage Capacity
+                      {audit.capacitySource ? ` (${audit.capacitySource})` : ''}
+                    </span>
+                    <span className="font-mono text-violet-700 font-semibold tabular-nums">
+                      {formatBytes(audit.combinedMediaBytes)} /{' '}
+                      {formatBytes(audit.verifiedCapacityBytes)} ({capacityUsedPct}%)
+                    </span>
+                  </div>
+                  <div className="h-2.5 rounded-full bg-gray-100 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        capacityUsedPct >= 85
+                          ? 'bg-red-500'
+                          : capacityUsedPct >= 65
+                          ? 'bg-amber-500'
+                          : 'bg-violet-600'
+                      }`}
+                      style={{ width: `${Math.max(2, capacityUsedPct)}%` }}
+                    />
+                  </div>
                 </div>
-                <div className="h-2.5 rounded-full bg-gray-100 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${
-                      capacityUsedPct >= 85 ? 'bg-red-500' : capacityUsedPct >= 65 ? 'bg-amber-500' : 'bg-violet-600'
-                    }`}
-                    style={{ width: `${Math.max(2, capacityUsedPct)}%` }}
-                  />
-                </div>
-              </div>
-            )}
+              )}
 
             {/* Usage Growth Over Time (From Real Persisted Daily Snapshots Only) */}
             <div className="rounded-xl bg-gray-50 border border-gray-200 p-4 space-y-3">

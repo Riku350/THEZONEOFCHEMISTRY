@@ -560,7 +560,8 @@ export interface CloudMonitoringResponse {
   databaseId: string;
   storageBucket: string;
   syncedAt: string;
-  configuredCapacityBytes: number | null;
+  verifiedCapacityBytes: number | null;
+  capacitySource: string | null;
   cloudMonitoringAvailable: boolean;
   cloudMonitoringReason: string;
   requiredSetup: string[];
@@ -595,7 +596,8 @@ export interface LiveStorageAuditResult {
   firestoreMediaFileCount: number;
   combinedMediaBytes: number;
   combinedMediaFiles: number;
-  configuredCapacityBytes: number | null;
+  verifiedCapacityBytes: number | null;
+  capacitySource: string | null;
   categoryStats: StorageCategoryStat[];
   files: StorageFileItem[];
   unusedFileCount: number;
