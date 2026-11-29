@@ -5,11 +5,17 @@ import { getClientIstNow } from './attendanceUtils';
 import {
   fetchPublicAttendanceHolidays,
   fetchStudentAttendanceById,
+  fetchTrackingProfileByApplicationNumber,
   lookupActiveStudentsForAttendanceById,
   lookupActiveStudentsForAttendanceByMobile,
+  lookupTrackingIndexById,
+  lookupTrackingIndexByMobile,
+  normalizeApplicationRef,
   normalizeIndianMobile,
   normalizeStudentId,
+  sha256Hex,
 } from './firestoreService';
+import type { AdmissionStage, ApplicationStatus, StudentStatus, StudentTrackingProfile } from '../types';
 
 export type RateLimitResult =
   | { ok: true; remaining: number }
@@ -652,3 +658,375 @@ export async function fetchStudentAttendanceReportApi(params: {
 
   return fallbackDirectFirestoreAttendanceReport(params);
 }
+
+// =============================================================================
+// Unified Admission Tracking Search API (3 Modes: Mobile, Student ID, App Ref)
+// =============================================================================
+export type AdmissionSearchMode = 'mobile' | 'studentId' | 'applicationRef';
+
+export interface PublicTrackingRecordDto {
+  applicationNumber: string;
+  studentId: string;
+  studentName: string;
+  fatherName: string;
+  studentClass: string;
+  course: string;
+  batch: string;
+  academicSession: string;
+  status: ApplicationStatus;
+  admissionStage: AdmissionStage;
+  studentStatus: '' | StudentStatus;
+  maskedMobile: string;
+  securityCode: string;
+  qrToken: string;
+  photoUrl: string;
+  photoDataUrl: string;
+  remarks: string;
+  submittedAt: string | null;
+  updatedAt: string | null;
+  idCardAvailable: boolean;
+}
+
+export interface LegacyIndexSummaryDto {
+  applicationNumber: string;
+  course: string;
+  admissionStage: AdmissionStage;
+  hasStudentId: boolean;
+  maskedMobile: string;
+}
+
+export type AdmissionTrackingSearchResult =
+  | {
+      ok: true;
+      mode: AdmissionSearchMode;
+      maskedMobile: string;
+      records: PublicTrackingRecordDto[];
+      needsLegacyMobileConfirmation?: boolean;
+      indexSummary?: LegacyIndexSummaryDto;
+    }
+  | {
+      ok: false;
+      code:
+        | 'INVALID_MOBILE'
+        | 'INVALID_STUDENT_ID'
+        | 'INVALID_APPLICATION_REF'
+        | 'APPLICATION_NUMBER_NOT_STUDENT_ID'
+        | 'STUDENT_ID_NOT_APPLICATION_REF'
+        | 'APPLICATION_NOT_FOUND'
+        | 'MOBILE_MISMATCH'
+        | 'RATE_LIMITED'
+        | 'SERVICE_UNAVAILABLE';
+      retryAfterSeconds?: number;
+      message: string;
+    };
+
+function sanitizeTrackingProfileClient(
+  profile: StudentTrackingProfile,
+  fallbackMaskedMobile = ''
+): PublicTrackingRecordDto {
+  const sid = (profile.studentId || '').trim().toUpperCase();
+  const status: ApplicationStatus =
+    profile.status === 'approved' || profile.status === 'rejected' ? profile.status : 'pending';
+  const stuStatus: '' | StudentStatus =
+    profile.studentStatus === 'active' || profile.studentStatus === 'suspended'
+      ? profile.studentStatus
+      : '';
+  const idCardAvailable = status === 'approved' && Boolean(sid) && stuStatus !== 'suspended';
+
+  return {
+    applicationNumber: (profile.applicationNumber || '').trim().toUpperCase(),
+    studentId: sid,
+    studentName: (profile.studentName || 'Student').trim(),
+    fatherName: (profile.fatherName || '—').trim(),
+    studentClass: (profile.studentClass || '—').trim(),
+    course: (profile.course || 'Chemistry').trim(),
+    batch: (profile.batch || 'Regular Batch').trim(),
+    academicSession: (profile.academicSession || '2026–2027').trim(),
+    status,
+    admissionStage: profile.admissionStage || (status === 'approved' ? (sid ? 'Student ID Generated' : 'Approved') : status === 'rejected' ? 'Rejected' : 'Application Submitted'),
+    studentStatus: stuStatus,
+    maskedMobile: fallbackMaskedMobile || '******',
+    securityCode: idCardAvailable ? (profile.securityCode || '') : '',
+    qrToken: idCardAvailable ? (profile.qrToken || `ZOC:${sid}`) : '',
+    photoUrl: profile.photoUrl || '',
+    photoDataUrl: profile.photoDataUrl || '',
+    remarks: profile.remarks || '',
+    submittedAt: profile.submittedAt?.toDate ? profile.submittedAt.toDate().toISOString() : null,
+    updatedAt: profile.updatedAt?.toDate ? profile.updatedAt.toDate().toISOString() : null,
+    idCardAvailable,
+  };
+}
+
+async function fallbackDirectFirestoreAdmissionSearch(params: {
+  mode: AdmissionSearchMode;
+  query: string;
+  legacyMobile?: string;
+}): Promise<AdmissionTrackingSearchResult> {
+  let normalizedMobile = '';
+  let normalizedStudentId = '';
+  let normalizedAppRef = '';
+  let normalizedLegacyMobile = '';
+
+  if (params.mode === 'mobile') {
+    const check = normalizeIndianMobile(params.query);
+    if (!check.ok) {
+      return { ok: false, code: 'INVALID_MOBILE', message: check.error };
+    }
+    normalizedMobile = check.mobile10;
+  } else if (params.mode === 'studentId') {
+    const check = normalizeStudentId(params.query);
+    if (!check.ok) {
+      return {
+        ok: false,
+        code: check.isApplicationNumber
+          ? 'APPLICATION_NUMBER_NOT_STUDENT_ID'
+          : 'INVALID_STUDENT_ID',
+        message: check.error,
+      };
+    }
+    normalizedStudentId = check.studentId;
+  } else {
+    const check = normalizeApplicationRef(params.query);
+    if (!check.ok) {
+      return {
+        ok: false,
+        code: check.isStudentId
+          ? 'STUDENT_ID_NOT_APPLICATION_REF'
+          : 'INVALID_APPLICATION_REF',
+        message: check.error,
+      };
+    }
+    normalizedAppRef = check.applicationRef;
+  }
+
+  if (params.legacyMobile && params.legacyMobile.trim()) {
+    const legCheck = normalizeIndianMobile(params.legacyMobile);
+    if (!legCheck.ok) {
+      return { ok: false, code: 'INVALID_MOBILE', message: legCheck.error };
+    }
+    normalizedLegacyMobile = legCheck.mobile10;
+  }
+
+  const rl = checkFallbackRateLimit('admission_search', 25);
+  if (!rl.allowed) {
+    return {
+      ok: false,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: rl.retryAfterSeconds,
+      message: `Too many search attempts. Please wait ${rl.retryAfterSeconds} seconds before trying again.`,
+    };
+  }
+
+  try {
+    const resolvedMap = new Map<string, PublicTrackingRecordDto>();
+
+    if (params.mode === 'mobile') {
+      const masked = `******${normalizedMobile.slice(-4)}`;
+      const idx = await lookupTrackingIndexByMobile(normalizedMobile);
+      if (idx && Array.isArray(idx.entries)) {
+        for (const entry of idx.entries) {
+          const prof = await fetchTrackingProfileByApplicationNumber(
+            entry.applicationNumber,
+            normalizedMobile
+          );
+          if (prof) {
+            const dto = sanitizeTrackingProfileClient(prof, masked);
+            resolvedMap.set(dto.applicationNumber || entry.applicationNumber, dto);
+          }
+        }
+      }
+
+      if (resolvedMap.size === 0) {
+        const attMatches = await lookupActiveStudentsForAttendanceByMobile(normalizedMobile);
+        for (const m of attMatches) {
+          const prof = await fetchTrackingProfileByApplicationNumber(m.studentId, normalizedMobile);
+          if (prof) {
+            const dto = sanitizeTrackingProfileClient(prof, masked);
+            resolvedMap.set(dto.studentId || m.studentId, dto);
+          }
+        }
+      }
+
+      const records = Array.from(resolvedMap.values());
+      if (records.length === 0) {
+        return { ok: false, code: 'APPLICATION_NOT_FOUND', message: 'Application Not Found.' };
+      }
+      return { ok: true, mode: params.mode, maskedMobile: masked, records };
+    }
+
+    const code = params.mode === 'studentId' ? normalizedStudentId : normalizedAppRef;
+    const idx = await lookupTrackingIndexById(code);
+    if (idx && Array.isArray(idx.entries) && idx.entries.length > 0) {
+      const masked = idx.maskedMobile || '******';
+      if (normalizedLegacyMobile && idx.mobileHash) {
+        const suppliedHash = await sha256Hex(normalizedLegacyMobile);
+        if (suppliedHash !== idx.mobileHash) {
+          return {
+            ok: false,
+            code: 'MOBILE_MISMATCH',
+            message: `Registered mobile mismatch. Please enter the 10-digit mobile number ending in ${masked.slice(-4)}.`,
+          };
+        }
+      }
+
+      for (const entry of idx.entries) {
+        const prof =
+          (await fetchTrackingProfileByApplicationNumber(
+            entry.applicationNumber,
+            normalizedLegacyMobile || undefined
+          )) ||
+          (params.mode === 'studentId'
+            ? await fetchTrackingProfileByApplicationNumber(
+                code,
+                normalizedLegacyMobile || undefined
+              )
+            : null);
+        if (prof) {
+          const dto = sanitizeTrackingProfileClient(prof, masked);
+          resolvedMap.set(dto.applicationNumber || dto.studentId || code, dto);
+        }
+      }
+
+      const records = Array.from(resolvedMap.values());
+      if (records.length > 0) {
+        return { ok: true, mode: params.mode, maskedMobile: masked, records };
+      }
+
+      const first = idx.entries[0];
+      return {
+        ok: true,
+        mode: params.mode,
+        maskedMobile: masked,
+        needsLegacyMobileConfirmation: true,
+        indexSummary: {
+          applicationNumber: first.applicationNumber,
+          course: first.course,
+          admissionStage: first.admissionStage,
+          hasStudentId: Boolean(first.hasStudentId),
+          maskedMobile: masked,
+        },
+        records: [],
+      };
+    }
+
+    const directProf = await fetchTrackingProfileByApplicationNumber(
+      code,
+      normalizedLegacyMobile || undefined
+    );
+    if (directProf) {
+      const dto = sanitizeTrackingProfileClient(directProf, '******');
+      return { ok: true, mode: params.mode, maskedMobile: dto.maskedMobile, records: [dto] };
+    }
+
+    return { ok: false, code: 'APPLICATION_NOT_FOUND', message: 'Application Not Found.' };
+  } catch (err) {
+    console.error('[tracking-fallback] Direct Firestore lookup failed:', err);
+    return {
+      ok: false,
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'Temporary Server Error. Please try again in a moment.',
+    };
+  }
+}
+
+export async function searchAdmissionTrackingApi(params: {
+  mode: AdmissionSearchMode;
+  query: string;
+  legacyMobile?: string;
+}): Promise<AdmissionTrackingSearchResult> {
+  const maxAttempts = 2;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { response, json, isJson } = await fetchJsonWithTimeout(
+        '/api/tracking/search',
+        {
+          method: 'POST',
+          body: JSON.stringify(params),
+        },
+        10000
+      );
+
+      if (response.ok && isJson && json && json.ok === true) {
+        return {
+          ok: true,
+          mode: (json.mode as AdmissionSearchMode) || params.mode,
+          maskedMobile: typeof json.maskedMobile === 'string' ? json.maskedMobile : '******',
+          records: Array.isArray(json.records)
+            ? (json.records as PublicTrackingRecordDto[])
+            : [],
+          needsLegacyMobileConfirmation: Boolean(json.needsLegacyMobileConfirmation),
+          indexSummary: json.indexSummary as LegacyIndexSummaryDto | undefined,
+        };
+      }
+
+      if (response.status === 404 && isJson && json) {
+        return {
+          ok: false,
+          code: 'APPLICATION_NOT_FOUND',
+          message: typeof json.error === 'string' && json.error ? json.error : 'Application Not Found.',
+        };
+      }
+
+      if (response.status === 400 && isJson && json) {
+        const rawCode = typeof json.code === 'string' ? json.code : '';
+        const allowedCodes = new Set([
+          'INVALID_MOBILE',
+          'INVALID_STUDENT_ID',
+          'INVALID_APPLICATION_REF',
+          'APPLICATION_NUMBER_NOT_STUDENT_ID',
+          'STUDENT_ID_NOT_APPLICATION_REF',
+          'MOBILE_MISMATCH',
+        ]);
+        const code = (
+          allowedCodes.has(rawCode)
+            ? rawCode
+            : params.mode === 'mobile'
+            ? 'INVALID_MOBILE'
+            : params.mode === 'studentId'
+            ? 'INVALID_STUDENT_ID'
+            : 'INVALID_APPLICATION_REF'
+        ) as Extract<AdmissionTrackingSearchResult, { ok: false }>['code'];
+        return {
+          ok: false,
+          code,
+          message: typeof json.error === 'string' && json.error ? json.error : 'Invalid search input.',
+        };
+      }
+
+      if (response.status === 429 && isJson && json) {
+        const waitSec = Math.max(1, Number(json.retryAfterSeconds) || 30);
+        return {
+          ok: false,
+          code: 'RATE_LIMITED',
+          retryAfterSeconds: waitSec,
+          message:
+            typeof json.error === 'string' && json.error
+              ? json.error
+              : `Too many search attempts. Please wait ${waitSec} seconds before retrying.`,
+        };
+      }
+
+      if (!isJson) {
+        return fallbackDirectFirestoreAdmissionSearch(params);
+      }
+
+      const isTransient = response.status === 502 || response.status === 503 || response.status === 504;
+      if (isTransient && attempt < maxAttempts) {
+        await delayMs(400);
+        continue;
+      }
+
+      return fallbackDirectFirestoreAdmissionSearch(params);
+    } catch {
+      if (attempt < maxAttempts) {
+        await delayMs(400);
+        continue;
+      }
+      return fallbackDirectFirestoreAdmissionSearch(params);
+    }
+  }
+
+  return fallbackDirectFirestoreAdmissionSearch(params);
+}
+

@@ -481,6 +481,7 @@ export type PublicView = 'home' | 'apply' | 'track' | 'attendance' | 'admin';
 export type AdminTab =
   | 'overview'
   | 'batches'
+  | 'teachers'
   | 'searchStudent'
   | 'paymentCollection'
   | 'teacherBanners'
@@ -494,5 +495,117 @@ export type AdminTab =
   | 'social'
   | 'gallery'
   | 'notices'
+  | 'storage'
   | 'settings';
+
+export type StorageCategory =
+  | 'Student Photos'
+  | 'Admission Documents'
+  | 'Student ID Cards'
+  | 'Payment Receipts'
+  | 'Batch Banners'
+  | 'Gallery Images'
+  | 'Other Files';
+
+export type StorageFileSource = 'cloud_storage' | 'firestore_private_media' | 'firestore_public_media';
+
+export interface StorageFileItem {
+  id: string;
+  source: StorageFileSource;
+  storagePath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAtIso: string | null;
+  category: StorageCategory;
+  associatedStudentId: string;
+  associatedApplicationNumber: string;
+  associatedLabel: string;
+  isUnused: boolean;
+  isProtectedRecord: boolean;
+  previewDataUrl?: string;
+}
+
+export interface StorageCategoryStat {
+  category: StorageCategory;
+  fileCount: number;
+  sizeBytes: number;
+  percentage: number;
+}
+
+export interface FirestoreCollectionStat {
+  collectionName: string;
+  label: string;
+  documentCount: number | null;
+  measuredBytes: number | null;
+  error?: string;
+}
+
+export interface StorageMetricsSnapshot {
+  id: string;
+  dateYmd: string;
+  cloudStorageBytes: number;
+  cloudStorageFiles: number;
+  firestoreMediaBytes: number;
+  firestoreMediaFiles: number;
+  totalMediaBytes: number;
+  totalMediaFiles: number;
+  totalFirestoreDocs: number;
+  recordedAtIso: string;
+}
+
+export interface CloudMonitoringResponse {
+  ok: boolean;
+  projectId: string;
+  databaseId: string;
+  storageBucket: string;
+  syncedAt: string;
+  configuredCapacityBytes: number | null;
+  cloudMonitoringAvailable: boolean;
+  cloudMonitoringReason: string;
+  requiredSetup: string[];
+  firestoreOps: {
+    reads24h: number | null;
+    writes24h: number | null;
+    deletes24h: number | null;
+    reads30d: number | null;
+    writes30d: number | null;
+    deletes30d: number | null;
+    dailyReads: Array<{ date: string; value: number }>;
+    dailyWrites: Array<{ date: string; value: number }>;
+    dailyDeletes: Array<{ date: string; value: number }>;
+  } | null;
+  gcsMetrics: {
+    totalBytes: number | null;
+    objectCount: number | null;
+    dailyBytes: Array<{ date: string; value: number }>;
+  } | null;
+}
+
+export interface LiveStorageAuditResult {
+  syncedAtIso: string;
+  projectId: string;
+  databaseId: string;
+  storageBucket: string;
+  cloudStorageStatus: 'connected' | 'unavailable';
+  cloudStorageError: string;
+  cloudStorageTotalBytes: number;
+  cloudStorageFileCount: number;
+  firestoreMediaTotalBytes: number;
+  firestoreMediaFileCount: number;
+  combinedMediaBytes: number;
+  combinedMediaFiles: number;
+  configuredCapacityBytes: number | null;
+  categoryStats: StorageCategoryStat[];
+  files: StorageFileItem[];
+  unusedFileCount: number;
+  unusedBytes: number;
+  firestoreCollections: FirestoreCollectionStat[];
+  totalFirestoreDocuments: number;
+  measuredFirestoreBytes: number;
+  snapshots: StorageMetricsSnapshot[];
+  cloudMonitoring: CloudMonitoringResponse | null;
+  cloudMonitoringFetchError: string;
+}
+
 

@@ -4,11 +4,10 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
-  CreditCard,
   Download,
   FileText,
+  Hash,
   IdCard,
-  KeyRound,
   Loader2,
   Phone,
   RotateCcw,
@@ -18,33 +17,24 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  cleanPhone,
-  fetchTrackingProfileByApplicationNumber,
-  lookupTrackingIndexById,
-  lookupTrackingIndexByMobile,
+  normalizeApplicationRef,
+  normalizeIndianMobile,
+  normalizeStudentId,
 } from '../lib/firestoreService';
 import { downloadIdCardPdf } from '../lib/idCardRenderer';
 import {
-  checkSearchRateLimit,
-  isFirebaseUnavailableError,
+  AdmissionSearchMode,
+  LegacyIndexSummaryDto,
+  PublicTrackingRecordDto,
+  searchAdmissionTrackingApi,
 } from '../lib/trackingApi';
-import {
-  AdmissionStage,
-  InstituteSettings,
-  StudentRecord,
-  StudentTrackingProfile,
-  TrackingIndexDoc,
-  TrackingIndexEntry,
-} from '../types';
+import { AdmissionStage, InstituteSettings, StudentRecord } from '../types';
 import { DigitalIdCardModal } from './DigitalIdCardModal';
-import { generateAdmissionFormPdf } from '../lib/admissionPdfGenerator';
 
 interface TrackMyAdmissionProps {
   settings: InstituteSettings;
   compact?: boolean;
 }
-
-type SearchMode = 'id' | 'mobile';
 
 const PROGRESS_STAGES: AdmissionStage[] = [
   'Application Submitted',
@@ -82,10 +72,7 @@ function getStageColorClasses(stage: AdmissionStage): string {
   }
 }
 
-function buildStudentRecordForIdCard(
-  profile: StudentTrackingProfile,
-  verifiedMobile: string
-): StudentRecord {
+function buildStudentRecordForIdCard(profile: PublicTrackingRecordDto): StudentRecord {
   const safeStudentId = profile.studentId || profile.applicationNumber;
   return {
     id: safeStudentId,
@@ -95,19 +82,19 @@ function buildStudentRecordForIdCard(
     securityCode: profile.securityCode || '0000',
     qrToken: profile.qrToken || `ZOC:${safeStudentId}`,
     studentName: profile.studentName,
-    studentMobile: verifiedMobile,
+    studentMobile: profile.maskedMobile || '—',
     fatherName: profile.fatherName,
     studentClass: profile.studentClass,
     course: profile.course,
     batch: profile.batch,
     photoUrl: profile.photoUrl || profile.photoDataUrl || '',
-    feeAmount: profile.feeAmount,
-    paidAmount: profile.paidAmount,
-    paymentStatus: profile.paymentStatus,
+    feeAmount: 0,
+    paidAmount: 0,
+    paymentStatus: 'PENDING',
     status: profile.studentStatus === 'suspended' ? 'suspended' : 'active',
     academicSession: profile.academicSession || '2026–2027',
-    approvedAt: profile.updatedAt,
-    updatedAt: profile.updatedAt,
+    approvedAt: null,
+    updatedAt: null,
   };
 }
 
@@ -115,71 +102,28 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
   settings,
   compact = false,
 }) => {
-  const [mode, setMode] = useState<SearchMode>('id');
+  const [mode, setMode] = useState<AdmissionSearchMode>('mobile');
   const [queryInput, setQueryInput] = useState('');
   const [searching, setSearching] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [notFound, setNotFound] = useState(false);
   const [rateLimitCountdown, setRateLimitCountdown] = useState(0);
 
-  // Zero-PII index lookup result
-  const [indexDoc, setIndexDoc] = useState<TrackingIndexDoc | null>(null);
-  const [selectedEntry, setSelectedEntry] = useState<TrackingIndexEntry | null>(null);
+  // Resolved public tracking records (zero sensitive fee/PII data)
+  const [maskedMobileLabel, setMaskedMobileLabel] = useState('');
+  const [records, setRecords] = useState<PublicTrackingRecordDto[]>([]);
+  const [selectedRecord, setSelectedRecord] = useState<PublicTrackingRecordDto | null>(null);
 
-  // Verified profile state (loaded directly upon search/selection)
-  const [verifiedMobile, setVerifiedMobile] = useState('');
-  const [verifiedProfile, setVerifiedProfile] = useState<StudentTrackingProfile | null>(null);
+  // Legacy pre-backfill fallback: if an older Student ID / App Ref exists in trackingIndex
+  // but Admin hasn't opened dashboard yet to write its app_/stu_ key, student can confirm
+  // their registered mobile once to unlock the existing prof_ key immediately.
+  const [legacySummary, setLegacySummary] = useState<LegacyIndexSummaryDto | null>(null);
+  const [legacyMobileInput, setLegacyMobileInput] = useState('');
+  const [unlockingLegacy, setUnlockingLegacy] = useState(false);
 
   // ID Card preview & PDF download state
   const [showIdCardModal, setShowIdCardModal] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
-  const [downloadingFormPdf, setDownloadingFormPdf] = useState(false);
-
-  const handleDownloadFormPdf = async () => {
-    if (!verifiedProfile || downloadingFormPdf) return;
-    setDownloadingFormPdf(true);
-    try {
-      await generateAdmissionFormPdf(
-        {
-          id: verifiedProfile.applicationNumber,
-          applicationNumber: verifiedProfile.applicationNumber,
-          studentName: verifiedProfile.studentName,
-          studentMobile: verifiedMobile || '—',
-          studentWhatsapp: verifiedMobile || '—',
-          fatherName: verifiedProfile.fatherName || '—',
-          motherName: '—',
-          gender: 'Male',
-          address: '—',
-          village: '—',
-          postOffice: '—',
-          district: '—',
-          state: 'Bihar',
-          pinCode: '—',
-          studentClass: verifiedProfile.studentClass as any,
-          stream: 'Science',
-          course: verifiedProfile.course,
-          batch: verifiedProfile.batch,
-          feeAmount: verifiedProfile.feeAmount,
-          paidAmount: verifiedProfile.paidAmount,
-          paymentStatus: verifiedProfile.paymentStatus,
-          status: verifiedProfile.studentStatus === 'suspended' ? 'rejected' : 'approved',
-          declarationAccepted: true,
-          photoUrl: verifiedProfile.photoUrl || verifiedProfile.photoDataUrl || '',
-          studentId: verifiedProfile.studentId,
-          submittedAt: verifiedProfile.submittedAt,
-          updatedAt: verifiedProfile.updatedAt,
-          trackingKey: '',
-          fatherMobile: '',
-          motherMobile: '',
-        },
-        settings
-      );
-    } catch (err) {
-      console.error('Admission PDF download error:', err);
-    } finally {
-      setDownloadingFormPdf(false);
-    }
-  };
 
   useEffect(() => {
     if (rateLimitCountdown <= 0) return;
@@ -189,39 +133,18 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
     return () => window.clearInterval(t);
   }, [rateLimitCountdown]);
 
-  // Load student profile directly when selectedEntry is set
-  useEffect(() => {
-    if (!selectedEntry) {
-      setVerifiedProfile(null);
-      setVerifiedMobile('');
-      return;
-    }
-    let cancelled = false;
-    void fetchTrackingProfileByApplicationNumber(selectedEntry.applicationNumber).then((profile) => {
-      if (cancelled) return;
-      if (profile) {
-        setVerifiedProfile(profile);
-        setVerifiedMobile(indexDoc?.maskedMobile || '—');
-      } else {
-        setErrorMsg('Unable to load student admission record. Please try again.');
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedEntry]);
-
   const resetResults = () => {
     setErrorMsg('');
     setNotFound(false);
-    setIndexDoc(null);
-    setSelectedEntry(null);
-    setVerifiedMobile('');
-    setVerifiedProfile(null);
+    setMaskedMobileLabel('');
+    setRecords([]);
+    setSelectedRecord(null);
+    setLegacySummary(null);
+    setLegacyMobileInput('');
     setShowIdCardModal(false);
   };
 
-  const handleModeSwitch = (nextMode: SearchMode) => {
+  const handleModeSwitch = (nextMode: AdmissionSearchMode) => {
     if (nextMode === mode) return;
     setMode(nextMode);
     setQueryInput('');
@@ -234,61 +157,110 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
 
     resetResults();
     const trimmed = queryInput.trim();
-    if (mode === 'id') {
-      if (trimmed.length < 4) {
-        setErrorMsg('Please enter a valid Student ID or Application Number.');
+
+    if (mode === 'mobile') {
+      const check = normalizeIndianMobile(trimmed);
+      if (!check.ok) {
+        setErrorMsg(check.error);
+        return;
+      }
+    } else if (mode === 'studentId') {
+      const check = normalizeStudentId(trimmed);
+      if (!check.ok) {
+        setErrorMsg(check.error);
         return;
       }
     } else {
-      const cleaned = cleanPhone(trimmed);
-      if (cleaned.length !== 10) {
-        setErrorMsg('Please enter a valid 10-digit Registered Mobile Number.');
+      const check = normalizeApplicationRef(trimmed);
+      if (!check.ok) {
+        setErrorMsg(check.error);
         return;
       }
     }
 
     setSearching(true);
     try {
-      const rl = await checkSearchRateLimit(mode, 'admission');
-      if (!rl.ok) {
-        if (rl.reason === 'rate_limited') {
-          setRateLimitCountdown(rl.retryAfterSeconds);
+      const res = await searchAdmissionTrackingApi({
+        mode,
+        query: trimmed,
+      });
+
+      if (!res.ok) {
+        if (res.code === 'RATE_LIMITED' && res.retryAfterSeconds) {
+          setRateLimitCountdown(res.retryAfterSeconds);
         }
-        setErrorMsg(rl.message);
+        if (res.code === 'APPLICATION_NOT_FOUND') {
+          setNotFound(true);
+          return;
+        }
+        setErrorMsg(res.message);
         return;
       }
 
-      const found =
-        mode === 'id'
-          ? await lookupTrackingIndexById(trimmed)
-          : await lookupTrackingIndexByMobile(trimmed);
+      setMaskedMobileLabel(res.maskedMobile);
+      if (res.needsLegacyMobileConfirmation && res.indexSummary) {
+        setLegacySummary(res.indexSummary);
+        return;
+      }
 
-      if (!found || !Array.isArray(found.entries) || found.entries.length === 0) {
+      if (res.records.length === 0) {
         setNotFound(true);
         return;
       }
 
-      setIndexDoc(found);
-      if (found.entries.length === 1) {
-        setSelectedEntry(found.entries[0]);
+      setRecords(res.records);
+      if (res.records.length === 1) {
+        setSelectedRecord(res.records[0]);
       }
     } catch (err) {
       console.error('Admission tracking lookup error:', err);
-      setErrorMsg(
-        isFirebaseUnavailableError(err)
-          ? 'Admission database is temporarily unreachable. Please check your connection and try again shortly.'
-          : 'Unable to connect to verification service right now. Please try again.'
-      );
+      setErrorMsg('Temporary Server Error. Please try again in a moment.');
     } finally {
       setSearching(false);
     }
   };
 
+  const handleLegacyMobileUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!legacySummary || unlockingLegacy) return;
+
+    const check = normalizeIndianMobile(legacyMobileInput);
+    if (!check.ok) {
+      setErrorMsg(check.error);
+      return;
+    }
+
+    setErrorMsg('');
+    setUnlockingLegacy(true);
+    try {
+      const res = await searchAdmissionTrackingApi({
+        mode,
+        query: queryInput.trim(),
+        legacyMobile: check.mobile10,
+      });
+      if (!res.ok) {
+        setErrorMsg(res.message);
+        return;
+      }
+      if (res.records.length > 0) {
+        setLegacySummary(null);
+        setRecords(res.records);
+        setSelectedRecord(res.records[0]);
+      } else {
+        setErrorMsg('Application Not Found.');
+      }
+    } catch (err) {
+      console.error('Legacy record unlock error:', err);
+      setErrorMsg('Temporary Server Error. Please try again in a moment.');
+    } finally {
+      setUnlockingLegacy(false);
+    }
+  };
+
   const idCardStudent = useMemo(() => {
-    if (!verifiedProfile || !verifiedMobile) return null;
-    if (verifiedProfile.status !== 'approved' || !verifiedProfile.studentId) return null;
-    return buildStudentRecordForIdCard(verifiedProfile, verifiedMobile);
-  }, [verifiedProfile, verifiedMobile]);
+    if (!selectedRecord || !selectedRecord.idCardAvailable) return null;
+    return buildStudentRecordForIdCard(selectedRecord);
+  }, [selectedRecord]);
 
   const handleDownloadPdfDirect = async () => {
     if (!idCardStudent || downloadingPdf) return;
@@ -301,8 +273,9 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
   };
 
   const activeStage: AdmissionStage | null =
-    verifiedProfile?.admissionStage || selectedEntry?.admissionStage || null;
+    selectedRecord?.admissionStage || legacySummary?.admissionStage || null;
   const activeRank = activeStage ? getStageRank(activeStage) : -2;
+  const hasAnyResult = records.length > 0 || Boolean(legacySummary) || notFound;
 
   return (
     <section
@@ -313,16 +286,16 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-gray-100">
         <div>
           <p className="text-[11px] font-semibold tracking-wider uppercase text-violet-700">
-            Student Self-Service
+            Student Self-Service Portal
           </p>
           <h2 className="font-display text-lg sm:text-xl font-bold text-gray-900 mt-0.5">
             TRACK MY ADMISSION
           </h2>
           <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
-            Check admission status and download your official Student ID Card without logging in.
+            Search by Registered Mobile Number, Student ID Number, or Application Reference Number.
           </p>
         </div>
-        {(indexDoc || notFound) && (
+        {hasAnyResult && (
           <button
             type="button"
             onClick={() => {
@@ -337,21 +310,9 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
         )}
       </div>
 
-      {/* Mode Selector + Single Search Input + SEARCH STATUS Button */}
+      {/* 3-Mode Selector + Single Search Input + SEARCH STATUS Button */}
       <form onSubmit={handleSearch} className="mt-4 space-y-3.5">
-        <div className="inline-grid grid-cols-2 p-1 rounded-xl bg-gray-100 w-full sm:w-auto">
-          <button
-            type="button"
-            onClick={() => handleModeSwitch('id')}
-            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-              mode === 'id'
-                ? 'bg-white text-violet-700 shadow-2xs'
-                : 'text-gray-600 hover:text-gray-900'
-            }`}
-          >
-            <IdCard className="w-3.5 h-3.5" />
-            Student ID Number
-          </button>
+        <div className="grid grid-cols-1 sm:inline-grid sm:grid-cols-3 p-1 rounded-xl bg-gray-100 w-full sm:w-auto gap-1 sm:gap-0">
           <button
             type="button"
             onClick={() => handleModeSwitch('mobile')}
@@ -364,6 +325,30 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
             <Phone className="w-3.5 h-3.5" />
             Registered Mobile
           </button>
+          <button
+            type="button"
+            onClick={() => handleModeSwitch('studentId')}
+            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              mode === 'studentId'
+                ? 'bg-white text-violet-700 shadow-2xs'
+                : 'text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            <IdCard className="w-3.5 h-3.5" />
+            Student ID Number
+          </button>
+          <button
+            type="button"
+            onClick={() => handleModeSwitch('applicationRef')}
+            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              mode === 'applicationRef'
+                ? 'bg-white text-violet-700 shadow-2xs'
+                : 'text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            <Hash className="w-3.5 h-3.5" />
+            Application Ref
+          </button>
         </div>
 
         <div className="flex flex-col sm:flex-row gap-2.5">
@@ -371,20 +356,23 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
             <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type={mode === 'mobile' ? 'tel' : 'text'}
-              inputMode={mode === 'mobile' ? 'numeric' : 'text'}
-              maxLength={mode === 'mobile' ? 10 : 40}
+              inputMode={mode === 'mobile' ? 'tel' : 'text'}
+              maxLength={mode === 'mobile' ? 18 : 48}
               value={queryInput}
               onChange={(e) => {
                 if (mode === 'mobile') {
-                  setQueryInput(e.target.value.replace(/[^0-9]/g, '').slice(0, 10));
+                  // Preserve +, spaces, hyphens so pasted +91 6299475970 is never truncated
+                  setQueryInput(e.target.value.replace(/[^0-9+\-\s()]/g, '').slice(0, 18));
                 } else {
                   setQueryInput(e.target.value.toUpperCase());
                 }
               }}
               placeholder={
-                mode === 'id'
-                  ? 'Enter Student ID or Application No. (e.g. ZOC-2026-482190)'
-                  : 'Enter 10-digit Registered Mobile Number'
+                mode === 'mobile'
+                  ? 'Enter Registered Mobile (e.g. 6299475970 or +91 6299475970)'
+                  : mode === 'studentId'
+                  ? 'Enter Student ID Number (e.g. ZOC-2026-482190)'
+                  : 'Enter Application Reference (e.g. ZOC2026-37460)'
               }
               className="w-full rounded-xl bg-gray-50 focus:bg-white border border-gray-200 focus:border-violet-500 pl-10 pr-3.5 py-3 text-sm font-mono text-gray-900 placeholder:font-sans placeholder-gray-400 focus:outline-none transition-colors"
             />
@@ -412,7 +400,7 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
         </div>
       </form>
 
-      {/* Validation / Rate-Limit Error */}
+      {/* Validation / Server / Rate-Limit Error */}
       {errorMsg && (
         <div className="mt-4 rounded-xl bg-red-50 border border-red-200 p-3.5 flex items-start gap-2.5 text-xs sm:text-sm text-red-700">
           <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -420,52 +408,59 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
         </div>
       )}
 
-      {/* Not Found State */}
+      {/* Accurate Application Not Found State */}
       {notFound && (
         <div className="mt-4 rounded-xl bg-gray-50 border border-gray-200 p-4 text-center">
-          <p className="text-sm font-semibold text-gray-900">No Matching Record Found</p>
+          <p className="text-sm font-semibold text-gray-900">Application Not Found.</p>
           <p className="mt-1 text-xs text-gray-500">
-            Verify your {mode === 'id' ? 'Student ID / Application Number' : '10-digit Registered Mobile Number'} and try again. For help call{' '}
+            Verify your{' '}
+            {mode === 'mobile'
+              ? 'Registered Mobile Number'
+              : mode === 'studentId'
+              ? 'Student ID Number'
+              : 'Application Reference Number'}{' '}
+            and try again. For help call{' '}
             <span className="font-mono text-gray-800">{settings.phone}</span>.
           </p>
         </div>
       )}
 
-      {/* STEP A: Multiple Applications Secure Selector (Shows ONLY Application No. & Course — Zero PII) */}
-      {indexDoc && indexDoc.entries.length > 1 && !selectedEntry && (
+      {/* Multi-Application Selector (when multiple records share one mobile) */}
+      {records.length > 1 && !selectedRecord && (
         <div className="mt-5 rounded-2xl bg-gray-50 border border-gray-200 p-4 space-y-3">
           <div>
             <p className="text-xs font-semibold text-violet-700">
-              {indexDoc.entries.length} Applications Linked to {indexDoc.maskedMobile}
+              {records.length} Admissions Linked to {maskedMobileLabel || 'Registered Mobile'}
             </p>
             <p className="text-xs text-gray-500 mt-0.5">
-              Select your application below to view your admission details and ID card.
+              Select a student admission record below to view full status and ID card download.
             </p>
           </div>
           <div className="space-y-2">
-            {indexDoc.entries.map((entry) => (
+            {records.map((rec) => (
               <button
-                key={entry.applicationNumber}
+                key={rec.applicationNumber || rec.studentId}
                 type="button"
-                onClick={() => {
-                  setSelectedEntry(entry);
-                  setVerifiedProfile(null);
-                }}
+                onClick={() => setSelectedRecord(rec)}
                 className="w-full text-left rounded-xl bg-white hover:border-violet-400 border border-gray-200 px-4 py-3 flex items-center justify-between gap-3 transition-colors cursor-pointer"
               >
                 <div className="min-w-0">
-                  <p className="font-mono text-sm font-bold text-gray-900 tabular-nums">
-                    {entry.applicationNumber}
+                  <p className="text-sm font-bold text-gray-900 truncate">{rec.studentName}</p>
+                  <p className="font-mono text-xs text-violet-700 tabular-nums mt-0.5">
+                    {rec.studentId ? `${rec.studentId} · ` : ''}
+                    {rec.applicationNumber}
                   </p>
-                  <p className="text-xs text-gray-600 truncate mt-0.5">{entry.course}</p>
+                  <p className="text-xs text-gray-600 truncate mt-0.5">
+                    {rec.studentClass} · {rec.course} · {rec.batch}
+                  </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <span
                     className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${getStageColorClasses(
-                      entry.admissionStage
+                      rec.admissionStage
                     )}`}
                   >
-                    {entry.admissionStage}
+                    {rec.admissionStage}
                   </span>
                   <ChevronRight className="w-4 h-4 text-gray-400" />
                 </div>
@@ -475,28 +470,103 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
         </div>
       )}
 
-      {/* STEP B: Admission Status Timeline (Visible for Selected Entry) */}
-      {indexDoc && selectedEntry && activeStage && (
+      {/* Legacy Pre-Backfill Record Unlock (Only shown if an older ID/Ref hasn't been backfilled yet) */}
+      {legacySummary && !selectedRecord && activeStage && (
         <div className="mt-5 space-y-4">
           <div className="rounded-2xl bg-gray-50 border border-gray-200 p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-gray-200">
               <div>
                 <p className="text-[11px] text-gray-500">Application Reference</p>
                 <p className="font-mono text-sm sm:text-base font-bold text-gray-900 tabular-nums">
-                  {selectedEntry.applicationNumber}
+                  {legacySummary.applicationNumber}
                 </p>
-                <p className="text-xs text-gray-600 mt-0.5">{selectedEntry.course}</p>
+                <p className="text-xs text-gray-600 mt-0.5">{legacySummary.course}</p>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold ${getStageColorClasses(
+                  activeStage
+                )}`}
+              >
+                {activeStage === 'Rejected' ? (
+                  <XCircle className="w-3.5 h-3.5" />
+                ) : activeStage === 'Student ID Generated' || activeStage === 'Approved' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Clock className="w-3.5 h-3.5" />
+                )}
+                {activeStage}
+              </span>
+            </div>
+
+            <form
+              onSubmit={handleLegacyMobileUnlock}
+              className="rounded-xl bg-white border border-violet-200 p-4 space-y-3"
+            >
+              <div>
+                <p className="text-xs font-semibold text-violet-800">
+                  Confirm Registered Mobile Number ({legacySummary.maskedMobile})
+                </p>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Enter your 10-digit registered mobile number ending in{' '}
+                  <span className="font-mono font-semibold text-gray-800">
+                    {legacySummary.maskedMobile.slice(-4)}
+                  </span>{' '}
+                  to load your full student admission profile and ID Card.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  maxLength={18}
+                  value={legacyMobileInput}
+                  onChange={(e) =>
+                    setLegacyMobileInput(e.target.value.replace(/[^0-9+\-\s()]/g, '').slice(0, 18))
+                  }
+                  placeholder={`Enter registered mobile ending in ${legacySummary.maskedMobile.slice(-4)}`}
+                  className="flex-1 rounded-xl bg-gray-50 focus:bg-white border border-gray-200 focus:border-violet-500 px-3.5 py-2.5 text-sm font-mono text-gray-900 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={unlockingLegacy}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  {unlockingLegacy ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      LOADING...
+                    </>
+                  ) : (
+                    'LOAD FULL RECORD'
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Resolved Student Admission Timeline + Public Profile (Zero Fee/Sensitive Data) */}
+      {selectedRecord && activeStage && (
+        <div className="mt-5 space-y-4">
+          {/* Status Timeline Card */}
+          <div className="rounded-2xl bg-gray-50 border border-gray-200 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-gray-200">
+              <div>
+                <p className="text-[11px] text-gray-500">Application Reference</p>
+                <p className="font-mono text-sm sm:text-base font-bold text-gray-900 tabular-nums">
+                  {selectedRecord.applicationNumber}
+                </p>
+                <p className="text-xs text-gray-600 mt-0.5">{selectedRecord.course}</p>
               </div>
               <div className="flex items-center gap-2">
-                {indexDoc.entries.length > 1 && !verifiedProfile && (
+                {records.length > 1 && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setSelectedEntry(null);
-                    }}
+                    onClick={() => setSelectedRecord(null)}
                     className="px-2.5 py-1 rounded-lg bg-white border border-gray-200 text-xs font-medium text-gray-600 hover:text-gray-900 cursor-pointer"
                   >
-                    Switch
+                    Switch Record
                   </button>
                 )}
                 <span
@@ -516,7 +586,7 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
               </div>
             </div>
 
-            {/* 5-Stage Status Stepper */}
+            {/* Stage Progress Stepper */}
             {activeStage === 'Rejected' ? (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {(['Application Submitted', 'Under Review', 'Rejected'] as AdmissionStage[]).map(
@@ -577,199 +647,156 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
             )}
           </div>
 
-
-
-          {/* STEP D: Official Verified Student Profile (Strictly After OTP Verification) */}
-          {verifiedProfile && (
-            <div className="rounded-2xl bg-white border border-gray-200 p-4 sm:p-6 space-y-5 shadow-2xs">
-              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 pb-4 border-b border-gray-100">
-                {/* Student Photograph */}
-                <div className="w-20 h-24 rounded-xl overflow-hidden border border-gray-200 bg-gray-50 shrink-0 flex items-center justify-center">
-                  {verifiedProfile.photoUrl || verifiedProfile.photoDataUrl ? (
-                    <img
-                      src={verifiedProfile.photoUrl || verifiedProfile.photoDataUrl}
-                      alt={verifiedProfile.studentName}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <User className="w-8 h-8 text-gray-300" />
-                  )}
-                </div>
-
-                <div className="flex-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      OTP Verified Official Record
-                    </span>
-                  </div>
-                  <h3 className="font-display text-lg sm:text-xl font-bold text-gray-900 mt-1 truncate">
-                    {verifiedProfile.studentName}
-                  </h3>
-                  <p className="text-xs text-gray-600 mt-0.5">
-                    Father&apos;s Name:{' '}
-                    <span className="font-medium text-gray-900">{verifiedProfile.fatherName}</span>
-                  </p>
-                  {verifiedProfile.studentId ? (
-                    <p className="mt-1.5 font-mono text-sm font-bold text-violet-700 tabular-nums">
-                      Student ID: {verifiedProfile.studentId}
-                    </p>
-                  ) : (
-                    <p className="mt-1.5 font-mono text-xs text-gray-500 tabular-nums">
-                      Application No.: {verifiedProfile.applicationNumber}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {/* Official Student Profile Details Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 text-xs sm:text-sm">
-                <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                  <p className="text-[11px] text-gray-500">Student ID Number</p>
-                  <p className="font-mono font-bold text-violet-700 mt-0.5 tabular-nums">
-                    {verifiedProfile.studentId || 'Pending Approval'}
-                  </p>
-                </div>
-                <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                  <p className="text-[11px] text-gray-500">Class</p>
-                  <p className="font-semibold text-gray-900 mt-0.5">
-                    {verifiedProfile.studentClass}
-                  </p>
-                </div>
-                <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                  <p className="text-[11px] text-gray-500">Course</p>
-                  <p className="font-semibold text-gray-900 mt-0.5">{verifiedProfile.course}</p>
-                </div>
-                <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                  <p className="text-[11px] text-gray-500">Batch Timing</p>
-                  <p className="font-semibold text-gray-900 mt-0.5">{verifiedProfile.batch}</p>
-                </div>
-                <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                  <p className="text-[11px] text-gray-500">Admission Status</p>
-                  <p
-                    className={`font-bold mt-0.5 ${
-                      verifiedProfile.status === 'approved'
-                        ? 'text-emerald-700'
-                        : verifiedProfile.status === 'rejected'
-                        ? 'text-red-600'
-                        : 'text-amber-600'
-                    }`}
-                  >
-                    {verifiedProfile.admissionStage}
-                  </p>
-                </div>
-                <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                  <p className="text-[11px] text-gray-500 flex items-center gap-1">
-                    <CreditCard className="w-3 h-3 text-violet-600" />
-                    Fee Payment Status
-                  </p>
-                  <p
-                    className={`font-bold mt-0.5 ${
-                      verifiedProfile.paymentStatus === 'PAID'
-                        ? 'text-emerald-700'
-                        : verifiedProfile.paymentStatus === 'PARTIAL'
-                        ? 'text-violet-700'
-                        : 'text-amber-600'
-                    }`}
-                  >
-                    {verifiedProfile.paymentStatus}
-                  </p>
-                  <p className="font-mono text-[11px] text-gray-500 tabular-nums mt-0.5">
-                    ₹{verifiedProfile.paidAmount.toLocaleString('en-IN')} / ₹
-                    {verifiedProfile.feeAmount.toLocaleString('en-IN')}
-                  </p>
-                </div>
-              </div>
-
-              {verifiedProfile.studentStatus === 'suspended' && (
-                <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700">
-                  This Student ID is currently marked <strong>SUSPENDED</strong>. Please contact{' '}
-                  {settings.instituteName} at <span className="font-mono">{settings.phone}</span>.
-                </div>
-              )}
-
-              {verifiedProfile.remarks && (
-                <div className="rounded-xl bg-gray-50 border border-gray-200 p-3 text-xs text-gray-700">
-                  <span className="font-semibold text-gray-900">Institute Note: </span>
-                  {verifiedProfile.remarks}
-                </div>
-              )}
-
-              {/* Action Buttons After Approval: VIEW ID CARD, DOWNLOAD ID CARD PDF, DOWNLOAD ADMISSION FORM PDF */}
-              <div className="pt-1 space-y-2.5">
-                {idCardStudent && (
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setShowIdCardModal(true)}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs sm:text-sm font-semibold tracking-wide transition-colors cursor-pointer"
-                    >
-                      <IdCard className="w-4 h-4" />
-                      VIEW ID CARD
-                    </button>
-                    <button
-                      type="button"
-                      disabled={downloadingPdf}
-                      onClick={() => void handleDownloadPdfDirect()}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white hover:bg-violet-50 border border-violet-200 text-violet-700 text-xs sm:text-sm font-semibold tracking-wide transition-colors disabled:opacity-60 cursor-pointer"
-                    >
-                      {downloadingPdf ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                          PREPARING ID PDF...
-                        </>
-                      ) : (
-                        <>
-                          <Download className="w-4 h-4" />
-                          DOWNLOAD ID CARD PDF
-                        </>
-                      )}
-                    </button>
-                  </div>
+          {/* Official Admission Record Card (Strictly Non-Sensitive Tracking Data) */}
+          <div className="rounded-2xl bg-white border border-gray-200 p-4 sm:p-6 space-y-5 shadow-2xs">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 pb-4 border-b border-gray-100">
+              <div className="w-20 h-24 rounded-xl overflow-hidden border border-gray-200 bg-gray-50 shrink-0 flex items-center justify-center">
+                {selectedRecord.photoUrl || selectedRecord.photoDataUrl ? (
+                  <img
+                    src={selectedRecord.photoUrl || selectedRecord.photoDataUrl}
+                    alt={selectedRecord.studentName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <User className="w-8 h-8 text-gray-300" />
                 )}
-
-                <div className="flex flex-col sm:flex-row gap-2.5">
-                  <button
-                    type="button"
-                    disabled={downloadingFormPdf}
-                    onClick={() => void handleDownloadFormPdf()}
-                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-violet-50 hover:bg-violet-100 border border-violet-200 text-violet-800 text-xs sm:text-sm font-semibold tracking-wide transition-colors disabled:opacity-60 cursor-pointer"
-                  >
-                    {downloadingFormPdf ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        GENERATING PDF...
-                      </>
-                    ) : (
-                      <>
-                        <Download className="w-4 h-4" />
-                        DOWNLOAD ADMISSION FORM PDF
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={downloadingFormPdf}
-                    onClick={() => void handleDownloadFormPdf()}
-                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white hover:bg-gray-50 border border-gray-200 text-gray-800 text-xs sm:text-sm font-semibold tracking-wide transition-colors cursor-pointer"
-                  >
-                    <FileText className="w-4 h-4 text-violet-600" />
-                    VIEW ADMISSION FORM
-                  </button>
-                </div>
               </div>
-              {!idCardStudent && (
-                <div className="rounded-xl bg-violet-50/50 border border-violet-100 p-3 flex items-center gap-2.5 text-xs text-violet-900">
-                  <FileText className="w-4 h-4 text-violet-600 shrink-0" />
-                  <span>
-                    {verifiedProfile.status === 'rejected'
-                      ? 'This application was not approved. Please contact the institute desk for assistance.'
-                      : 'Your official Student ID Card will unlock here automatically once approved by the admin.'}
+
+              <div className="flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-violet-700">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Official Admission Record
                   </span>
+                  {selectedRecord.maskedMobile && (
+                    <span className="text-[11px] font-mono text-gray-500">
+                      · {selectedRecord.maskedMobile}
+                    </span>
+                  )}
                 </div>
-              )}
+                <h3 className="font-display text-lg sm:text-xl font-bold text-gray-900 mt-1 truncate">
+                  {selectedRecord.studentName}
+                </h3>
+                <p className="text-xs text-gray-600 mt-0.5">
+                  Father&apos;s Name:{' '}
+                  <span className="font-medium text-gray-900">{selectedRecord.fatherName}</span>
+                </p>
+                {selectedRecord.studentId ? (
+                  <p className="mt-1.5 font-mono text-sm font-bold text-violet-700 tabular-nums">
+                    Student ID: {selectedRecord.studentId}
+                  </p>
+                ) : (
+                  <p className="mt-1.5 font-mono text-xs text-amber-700">
+                    Student ID Not Generated Yet.
+                  </p>
+                )}
+              </div>
             </div>
-          )}
+
+            {/* Public Non-Sensitive Student Details Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 text-xs sm:text-sm">
+              <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
+                <p className="text-[11px] text-gray-500">Student ID Number</p>
+                <p className="font-mono font-bold text-violet-700 mt-0.5 tabular-nums">
+                  {selectedRecord.studentId || 'Not Generated Yet'}
+                </p>
+              </div>
+              <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
+                <p className="text-[11px] text-gray-500">Application Reference</p>
+                <p className="font-mono font-semibold text-gray-900 mt-0.5 tabular-nums">
+                  {selectedRecord.applicationNumber}
+                </p>
+              </div>
+              <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
+                <p className="text-[11px] text-gray-500">Class</p>
+                <p className="font-semibold text-gray-900 mt-0.5">
+                  {selectedRecord.studentClass}
+                </p>
+              </div>
+              <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
+                <p className="text-[11px] text-gray-500">Course</p>
+                <p className="font-semibold text-gray-900 mt-0.5">{selectedRecord.course}</p>
+              </div>
+              <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
+                <p className="text-[11px] text-gray-500">Batch Timing</p>
+                <p className="font-semibold text-gray-900 mt-0.5">{selectedRecord.batch}</p>
+              </div>
+              <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
+                <p className="text-[11px] text-gray-500">Admission Status</p>
+                <p
+                  className={`font-bold mt-0.5 ${
+                    selectedRecord.status === 'approved'
+                      ? 'text-emerald-700'
+                      : selectedRecord.status === 'rejected'
+                      ? 'text-red-600'
+                      : 'text-amber-600'
+                  }`}
+                >
+                  {selectedRecord.admissionStage}
+                </p>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  Session {selectedRecord.academicSession}
+                </p>
+              </div>
+            </div>
+
+            {selectedRecord.studentStatus === 'suspended' && (
+              <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700">
+                This Student ID is currently marked <strong>SUSPENDED</strong>. Please contact{' '}
+                {settings.instituteName} at <span className="font-mono">{settings.phone}</span>.
+              </div>
+            )}
+
+            {selectedRecord.remarks && (
+              <div className="rounded-xl bg-gray-50 border border-gray-200 p-3 text-xs text-gray-700">
+                <span className="font-semibold text-gray-900">Institute Note: </span>
+                {selectedRecord.remarks}
+              </div>
+            )}
+
+            {/* Official Student ID Card Download Actions (Unlocked when Approved & Generated) */}
+            {idCardStudent ? (
+              <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowIdCardModal(true)}
+                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs sm:text-sm font-semibold tracking-wide transition-colors cursor-pointer"
+                >
+                  <IdCard className="w-4 h-4" />
+                  VIEW ID CARD
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingPdf}
+                  onClick={() => void handleDownloadPdfDirect()}
+                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white hover:bg-violet-50 border border-violet-200 text-violet-700 text-xs sm:text-sm font-semibold tracking-wide transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {downloadingPdf ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      PREPARING ID PDF...
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4" />
+                      DOWNLOAD ID CARD PDF
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-xl bg-violet-50/60 border border-violet-100 p-3.5 flex items-start gap-2.5 text-xs text-violet-900">
+                <FileText className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" />
+                <span>
+                  {selectedRecord.status === 'rejected'
+                    ? 'This application was not approved. Please contact the institute desk for assistance.'
+                    : selectedRecord.status === 'pending'
+                    ? 'Application Pending. Your official Student ID Card will unlock here automatically once approved by administration.'
+                    : 'Student ID Not Generated Yet. Please check again shortly or contact the institute office.'}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

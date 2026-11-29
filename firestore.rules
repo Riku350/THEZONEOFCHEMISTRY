@@ -715,6 +715,28 @@ service cloud.firestore {
         && data.modifiedAt is timestamp;
     }
 
+    function isValidStorageMetricsSnapshot(data) {
+      return data.keys().hasAll([
+          'dateYmd', 'cloudStorageBytes', 'cloudStorageFiles',
+          'firestoreMediaBytes', 'firestoreMediaFiles',
+          'totalMediaBytes', 'totalMediaFiles', 'totalFirestoreDocs', 'recordedAt'
+        ])
+        && data.keys().hasOnly([
+          'dateYmd', 'cloudStorageBytes', 'cloudStorageFiles',
+          'firestoreMediaBytes', 'firestoreMediaFiles',
+          'totalMediaBytes', 'totalMediaFiles', 'totalFirestoreDocs', 'recordedAt'
+        ])
+        && isValidDateString(data.dateYmd)
+        && isNonNegNumber(data.cloudStorageBytes, 100000000000000)
+        && isNonNegNumber(data.cloudStorageFiles, 100000000)
+        && isNonNegNumber(data.firestoreMediaBytes, 100000000000000)
+        && isNonNegNumber(data.firestoreMediaFiles, 100000000)
+        && isNonNegNumber(data.totalMediaBytes, 100000000000000)
+        && isNonNegNumber(data.totalMediaFiles, 100000000)
+        && isNonNegNumber(data.totalFirestoreDocs, 1000000000)
+        && data.recordedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -1135,6 +1157,16 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/students/$(incoming().studentId))
         && isAdmin();
       allow update, delete: if false;
+    }
+
+    match /storageMetricsSnapshots/{snapshotId} {
+      allow get: if isValidId(snapshotId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isValidId(snapshotId)
+        && isValidStorageMetricsSnapshot(incoming())
+        && incoming().recordedAt == request.time
+        && isAdmin();
+      allow delete: if isValidId(snapshotId) && isAdmin();
     }
   }
 }

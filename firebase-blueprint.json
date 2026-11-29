@@ -631,6 +631,33 @@
         "modifiedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["logId", "studentId", "studentName", "previousFee", "newFee", "reason", "modifiedBy", "modifiedAt"]
+    },
+    "StorageMetricsSnapshot": {
+      "title": "StorageMetricsSnapshot",
+      "description": "Daily admin-recorded live snapshot of Firebase Cloud Storage, uploaded media, and Firestore document totals.",
+      "type": "object",
+      "properties": {
+        "dateYmd": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "cloudStorageBytes": { "type": "number" },
+        "cloudStorageFiles": { "type": "number" },
+        "firestoreMediaBytes": { "type": "number" },
+        "firestoreMediaFiles": { "type": "number" },
+        "totalMediaBytes": { "type": "number" },
+        "totalMediaFiles": { "type": "number" },
+        "totalFirestoreDocs": { "type": "number" },
+        "recordedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "dateYmd",
+        "cloudStorageBytes",
+        "cloudStorageFiles",
+        "firestoreMediaBytes",
+        "firestoreMediaFiles",
+        "totalMediaBytes",
+        "totalMediaFiles",
+        "totalFirestoreDocs",
+        "recordedAt"
+      ]
     }
   },
   "firestore": {
@@ -737,6 +764,10 @@
     "/feeAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/FeeAuditLog" },
       "description": "Immutable audit log of individual student fee overrides."
+    },
+    "/storageMetricsSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/StorageMetricsSnapshot" },
+      "description": "Daily live Firebase storage & Firestore metrics snapshots (admin-only)."
     }
   }
 }

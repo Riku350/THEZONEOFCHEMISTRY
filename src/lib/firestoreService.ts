@@ -114,6 +114,18 @@ export async function buildProfileKey(applicationNumber: string, rawMobile: stri
   return `prof_${hash}`;
 }
 
+export async function buildAppProfileKey(applicationNumber: string): Promise<string> {
+  const normApp = sanitizeId(applicationNumber.trim().toUpperCase());
+  const hash = await sha256Hex(normApp);
+  return `app_${hash}`;
+}
+
+export async function buildStudentProfileKey(studentId: string): Promise<string> {
+  const normStu = sanitizeId(studentId.trim().toUpperCase());
+  const hash = await sha256Hex(normStu);
+  return `stu_${hash}`;
+}
+
 export function deriveAdmissionStage(
   status: ApplicationStatus,
   studentId?: string,
@@ -200,6 +212,30 @@ export function normalizeStudentId(
     };
   }
   return { ok: true, studentId: cleaned };
+}
+
+export function normalizeApplicationRef(
+  raw: unknown
+): { ok: true; applicationRef: string } | { ok: false; isStudentId?: boolean; error: string } {
+  let cleaned = String(raw ?? '').trim().toUpperCase();
+  if (cleaned.startsWith('ZOC:')) {
+    cleaned = cleaned.slice(4).trim();
+  }
+  if (!cleaned || cleaned.length < 4 || cleaned.length > 64 || !/^[A-Z0-9_\-]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      error: 'Invalid Application Reference Number. Example: ZOC2026-37460.',
+    };
+  }
+  if (/^ZOC-[0-9]{4}-[0-9]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      isStudentId: true,
+      error:
+        'You entered a Student ID — please switch to the Student ID tab or enter your Application Reference (e.g., ZOC2026-37460).',
+    };
+  }
+  return { ok: true, applicationRef: cleaned };
 }
 
 export function generateApplicationNumber(): string {
@@ -540,12 +576,13 @@ export async function submitAdmissionApplication(
     updatedAt: nowTs,
   };
 
-  // Cryptographic lookup IDs for zero-PII tracking index & OTP-gated profile
-  const [mobileHash, mobLookupId, appLookupId, profileKey] = await Promise.all([
+  // Cryptographic lookup IDs for zero-PII tracking index & direct tracking profile
+  const [mobileHash, mobLookupId, appLookupId, profileKey, appProfileKey] = await Promise.all([
     sha256Hex(cleanedMobile),
     buildMobileLookupId(cleanedMobile),
     buildCodeLookupId(applicationNumber),
     buildProfileKey(applicationNumber, cleanedMobile),
+    buildAppProfileKey(applicationNumber),
   ]);
   const maskedMobile = maskMobileNumber(cleanedMobile);
   const newIndexEntry: TrackingIndexEntry = {
@@ -588,6 +625,7 @@ export async function submitAdmissionApplication(
     batch.set(doc(db, 'applications', applicationNumber), appDoc);
     batch.set(doc(db, 'applicationStatus', trackingKey), statusDoc);
     batch.set(doc(db, 'studentTrackingProfiles', profileKey), trackingProfileDoc);
+    batch.set(doc(db, 'studentTrackingProfiles', appProfileKey), trackingProfileDoc);
     batch.set(doc(db, 'trackingIndex', appLookupId), {
       lookupType: 'id',
       maskedMobile,
@@ -697,40 +735,99 @@ export async function fetchVerifiedTrackingProfile(
 }
 
 export async function fetchTrackingProfileByApplicationNumber(
-  appOrStudentId: string
+  appOrStudentId: string,
+  knownMobile?: string
 ): Promise<StudentTrackingProfile | null> {
   const norm = sanitizeId(appOrStudentId.trim().toUpperCase());
   if (!norm) return null;
+  const cleanedMobile = knownMobile ? cleanPhone(knownMobile) : '';
   try {
-    // Direct document fetch by ID (avoids collection queries that require admin permission)
-    const docRef = doc(db, 'studentTrackingProfiles', norm);
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      return { id: snap.id, ...snap.data() } as StudentTrackingProfile;
+    // 1. Deterministic composite key when mobile is known (works immediately for ALL legacy records)
+    if (cleanedMobile.length === 10) {
+      const profKey = await buildProfileKey(norm, cleanedMobile);
+      const profSnap = await getDoc(doc(db, 'studentTrackingProfiles', profKey));
+      if (profSnap.exists()) {
+        return { id: profSnap.id, ...profSnap.data() } as StudentTrackingProfile;
+      }
+
+      const statusKey = sanitizeId(`${norm}_${cleanedMobile}`);
+      const statusSnap = await getDoc(doc(db, 'applicationStatus', statusKey));
+      if (statusSnap.exists()) {
+        const statusData = statusSnap.data();
+        const sid = typeof statusData.studentId === 'string' ? statusData.studentId : '';
+        return {
+          id: statusSnap.id,
+          applicationNumber: statusData.applicationNumber || norm,
+          studentId: sid,
+          studentName: statusData.studentName || '',
+          fatherName: statusData.fatherName || '—',
+          studentClass: statusData.studentClass || 'Class 11',
+          course: statusData.course || '',
+          batch: statusData.batch || '',
+          academicSession: '2026–2027',
+          status: statusData.status || 'pending',
+          admissionStage: deriveAdmissionStage(statusData.status || 'pending', sid),
+          feeAmount: statusData.feeAmount || 0,
+          paidAmount: statusData.paidAmount || 0,
+          paymentStatus: statusData.paymentStatus || 'PENDING',
+          remarks: statusData.remarks || '',
+          submittedAt: statusData.submittedAt || null,
+          updatedAt: statusData.updatedAt || null,
+        } as StudentTrackingProfile;
+      }
     }
 
-    const statusRef = doc(db, 'applicationStatus', norm);
-    const statusSnap = await getDoc(statusRef);
-    if (statusSnap.exists()) {
-      const statusData = statusSnap.data();
-      return {
-        id: statusData.applicationNumber || norm,
-        applicationNumber: statusData.applicationNumber || norm,
-        studentId: statusData.studentId || '',
-        studentName: statusData.studentName || '',
-        fatherName: statusData.fatherName || '',
-        studentClass: statusData.studentClass || 'Class 11',
-        course: statusData.course || '',
-        batch: statusData.batch || '',
-        academicSession: '2026–2027',
-        status: statusData.status || 'pending',
-        admissionStage: statusData.status === 'approved' ? 'Approved' : 'Application Submitted',
-        feeAmount: statusData.feeAmount || 5500,
-        paidAmount: statusData.paidAmount || 0,
-        paymentStatus: statusData.paymentStatus || 'PENDING',
-        submittedAt: statusData.submittedAt || null,
-        updatedAt: statusData.updatedAt || null,
-      } as StudentTrackingProfile;
+    // 2. Deterministic Application Reference profile key
+    const appKey = await buildAppProfileKey(norm);
+    const appSnap = await getDoc(doc(db, 'studentTrackingProfiles', appKey));
+    if (appSnap.exists()) {
+      return { id: appSnap.id, ...appSnap.data() } as StudentTrackingProfile;
+    }
+
+    // 3. Deterministic Student ID profile key
+    const stuKey = await buildStudentProfileKey(norm);
+    const stuSnap = await getDoc(doc(db, 'studentTrackingProfiles', stuKey));
+    if (stuSnap.exists()) {
+      return { id: stuSnap.id, ...stuSnap.data() } as StudentTrackingProfile;
+    }
+
+    // 4. Direct raw document fetch fallback
+    const directSnap = await getDoc(doc(db, 'studentTrackingProfiles', norm));
+    if (directSnap.exists()) {
+      return { id: directSnap.id, ...directSnap.data() } as StudentTrackingProfile;
+    }
+
+    // 5. Attendance lookup index fallback for approved Student IDs
+    const attIdKey = `attid_${await sha256Hex(norm)}`;
+    const attSnap = await getDoc(doc(db, 'attendanceLookupIndex', attIdKey));
+    if (attSnap.exists() && Array.isArray(attSnap.data().entries)) {
+      const match = (attSnap.data().entries as AttendanceLookupEntry[]).find(
+        (e) => e.studentId?.trim().toUpperCase() === norm
+      );
+      if (match) {
+        return {
+          id: attSnap.id,
+          applicationNumber: norm,
+          studentId: match.studentId,
+          studentName: match.studentName,
+          fatherName: match.fatherName,
+          studentClass: match.studentClass,
+          course: match.course,
+          batch: match.batch,
+          academicSession: '2026–2027',
+          status: 'approved',
+          admissionStage: 'Student ID Generated',
+          studentStatus: 'active',
+          feeAmount: 0,
+          paidAmount: 0,
+          paymentStatus: 'PENDING',
+          qrToken: `ZOC:${match.studentId}`,
+          photoUrl: match.photoUrl || '',
+          photoDataUrl: match.photoDataUrl || '',
+          submittedAt: null,
+          updatedAt: null,
+        };
+      }
     }
 
     return null;
@@ -775,12 +872,15 @@ async function syncAdminTrackingRecords(payload: AdminTrackingSyncPayload): Prom
   const appNo = sanitizeId(payload.applicationNumber);
   const studentId = payload.studentId ? sanitizeId(payload.studentId) : '';
 
-  const [mobileHash, mobLookupId, appLookupId, profileKey] = await Promise.all([
-    sha256Hex(cleanedMobile),
-    buildMobileLookupId(cleanedMobile),
-    buildCodeLookupId(appNo),
-    buildProfileKey(appNo, cleanedMobile),
-  ]);
+  const [mobileHash, mobLookupId, appLookupId, profileKey, appProfileKey, stuProfileKey] =
+    await Promise.all([
+      sha256Hex(cleanedMobile),
+      buildMobileLookupId(cleanedMobile),
+      buildCodeLookupId(appNo),
+      buildProfileKey(appNo, cleanedMobile),
+      buildAppProfileKey(appNo),
+      studentId ? buildStudentProfileKey(studentId) : Promise.resolve(''),
+    ]);
   const maskedMobile = maskMobileNumber(cleanedMobile);
   const nowTs = serverTimestamp();
 
@@ -829,6 +929,10 @@ async function syncAdminTrackingRecords(payload: AdminTrackingSyncPayload): Prom
 
   const batch = writeBatch(db);
   batch.set(profRef, profileData);
+  batch.set(doc(db, 'studentTrackingProfiles', appProfileKey), profileData);
+  if (stuProfileKey) {
+    batch.set(doc(db, 'studentTrackingProfiles', stuProfileKey), profileData);
+  }
 
   // 1. Update Application Number index
   batch.set(doc(db, 'trackingIndex', appLookupId), {
@@ -949,21 +1053,36 @@ export async function syncMissingTrackingRecords(
     try {
       const linkedStudent = studentByApp.get(app.applicationNumber);
       const mobile = linkedStudent?.studentMobile || app.studentMobile;
-      const profileKey = await buildProfileKey(app.applicationNumber, mobile);
-      const existingSnap = await getDoc(doc(db, 'studentTrackingProfiles', profileKey));
+      const effectiveStudentId = linkedStudent?.studentId || app.studentId || '';
+      const [profileKey, appProfileKey, stuProfileKey] = await Promise.all([
+        buildProfileKey(app.applicationNumber, mobile),
+        buildAppProfileKey(app.applicationNumber),
+        effectiveStudentId ? buildStudentProfileKey(effectiveStudentId) : Promise.resolve(''),
+      ]);
+      const [existingSnap, existingAppSnap, existingStuSnap] = await Promise.all([
+        getDoc(doc(db, 'studentTrackingProfiles', profileKey)),
+        getDoc(doc(db, 'studentTrackingProfiles', appProfileKey)),
+        stuProfileKey
+          ? getDoc(doc(db, 'studentTrackingProfiles', stuProfileKey))
+          : Promise.resolve(null),
+      ]);
 
-      // Skip if already synced and matches current studentId & status
-      if (existingSnap.exists()) {
+      // Skip ONLY if all required lookup keys exist and match current studentId & status
+      if (
+        existingSnap.exists() &&
+        existingAppSnap.exists() &&
+        (!stuProfileKey || existingStuSnap?.exists())
+      ) {
         const data = existingSnap.data();
         const expectedStage = deriveAdmissionStage(
           app.status,
-          linkedStudent?.studentId || app.studentId,
+          effectiveStudentId,
           data.admissionStage as AdmissionStage | undefined
         );
         if (
           data.status === app.status &&
           data.admissionStage === expectedStage &&
-          (data.studentId || '') === (linkedStudent?.studentId || app.studentId || '') &&
+          (data.studentId || '') === effectiveStudentId &&
           data.paidAmount === (linkedStudent?.paidAmount ?? app.paidAmount)
         ) {
           continue;
@@ -1448,13 +1567,21 @@ export async function deleteApplicationRecord(application: AdmissionApplication)
     batch.delete(doc(db, 'applications', application.id));
     batch.delete(doc(db, 'applicationStatus', application.trackingKey));
 
-    // Also remove tracking index and tracking profile for deleted application
+    // Also remove tracking index and tracking profiles for deleted application
     const cleanedMobile = cleanPhone(application.studentMobile);
-    const appLookupId = await buildCodeLookupId(application.applicationNumber);
+    const [appLookupId, appProfileKey] = await Promise.all([
+      buildCodeLookupId(application.applicationNumber),
+      buildAppProfileKey(application.applicationNumber),
+    ]);
     batch.delete(doc(db, 'trackingIndex', appLookupId));
+    batch.delete(doc(db, 'studentTrackingProfiles', appProfileKey));
     if (application.studentId) {
-      const stuLookupId = await buildCodeLookupId(application.studentId);
+      const [stuLookupId, stuProfileKey] = await Promise.all([
+        buildCodeLookupId(application.studentId),
+        buildStudentProfileKey(application.studentId),
+      ]);
       batch.delete(doc(db, 'trackingIndex', stuLookupId));
+      batch.delete(doc(db, 'studentTrackingProfiles', stuProfileKey));
     }
     if (cleanedMobile.length === 10) {
       const [profileKey, mobLookupId, mobileHash] = await Promise.all([

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -47,6 +47,7 @@ interface AdminBatchManagerProps {
   students: StudentRecord[];
   applications: AdmissionApplication[];
   settings: InstituteSettings;
+  initialSection?: 'batches' | 'teachers';
   onToast: (msg: string) => void;
 }
 
@@ -80,9 +81,14 @@ export const AdminBatchManager: React.FC<AdminBatchManagerProps> = ({
   students,
   applications,
   settings,
+  initialSection = 'batches',
   onToast,
 }) => {
-  const [section, setSection] = useState<'batches' | 'teachers'>('batches');
+  const [section, setSection] = useState<'batches' | 'teachers'>(initialSection);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');

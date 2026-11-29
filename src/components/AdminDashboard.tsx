@@ -14,6 +14,7 @@ import {
   Edit3,
   Eye,
   GraduationCap,
+  HardDrive,
   Home,
   IdCard,
   Image as ImageIcon,
@@ -95,6 +96,7 @@ import { AdminPaymentCollection } from './AdminPaymentCollection';
 import { AdminPendingFeesPanel } from './AdminPendingFeesPanel';
 import { AdminQrScanner } from './AdminQrScanner';
 import { AdminSocialLinksPanel } from './AdminSocialLinksPanel';
+import { AdminStorageMonitor } from './AdminStorageMonitor';
 import {
   AdminStudentSearchPanel,
   CompleteStudentRecordModal,
@@ -630,54 +632,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         },
       ]
     : [
-        { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4" /> },
+        { id: 'overview', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
         {
           id: 'batches',
           label: 'Batch Management',
           icon: <Layers className="w-4 h-4" />,
           badge: batches.filter((b) => b.active && !b.archived).length || undefined,
         },
+        { id: 'students', label: 'All Students', icon: <GraduationCap className="w-4 h-4" /> },
         {
           id: 'searchStudent',
-          label: 'Search Any Student',
+          label: 'Global Student Search',
           icon: <UserSearch className="w-4 h-4" />,
         },
         {
-          id: 'paymentCollection',
-          label: 'Payment Collection',
-          icon: <IndianRupee className="w-4 h-4" />,
-        },
-        {
-          id: 'teacherBanners',
-          label: 'Teacher Banners',
-          icon: <Sparkles className="w-4 h-4" />,
-          badge: pendingTeacherBannersCount > 0 ? pendingTeacherBannersCount : undefined,
-        },
-        {
           id: 'applications',
-          label: 'Applications',
+          label: 'Admission Management',
           icon: <ClipboardList className="w-4 h-4" />,
           badge: kpis.pendingApplications > 0 ? kpis.pendingApplications : undefined,
         },
-        { id: 'students', label: 'Students', icon: <GraduationCap className="w-4 h-4" /> },
-        { id: 'attendance', label: 'Attendance', icon: <CalendarCheck className="w-4 h-4" /> },
-        { id: 'scanner', label: 'QR Scanner', icon: <QrCode className="w-4 h-4" /> },
-        { id: 'fees', label: 'Fee Rules & Ledger', icon: <CreditCard className="w-4 h-4" /> },
+        {
+          id: 'paymentCollection',
+          label: 'Fee Collection',
+          icon: <IndianRupee className="w-4 h-4" />,
+        },
+        { id: 'fees', label: 'Payment History', icon: <CreditCard className="w-4 h-4" /> },
         {
           id: 'pendingFees',
           label: 'Pending Fees',
           icon: <CreditCard className="w-4 h-4 text-amber-500" />,
           badge: pendingPaymentStudents.length > 0 ? pendingPaymentStudents.length : undefined,
         },
-        { id: 'banners', label: 'Homepage Banners', icon: <LayoutTemplate className="w-4 h-4" /> },
+        { id: 'attendance', label: 'Attendance Management', icon: <CalendarCheck className="w-4 h-4" /> },
+        { id: 'scanner', label: 'QR Scanner', icon: <QrCode className="w-4 h-4" /> },
+        {
+          id: 'teachers',
+          label: 'Teacher Management',
+          icon: <Users className="w-4 h-4" />,
+          badge: teachers.filter((t) => t.active).length || undefined,
+        },
+        { id: 'banners', label: 'Banner Management', icon: <LayoutTemplate className="w-4 h-4" /> },
+        {
+          id: 'teacherBanners',
+          label: 'Teacher Banners',
+          icon: <Sparkles className="w-4 h-4" />,
+          badge: pendingTeacherBannersCount > 0 ? pendingTeacherBannersCount : undefined,
+        },
+        { id: 'gallery', label: 'Gallery Management', icon: <ImageIcon className="w-4 h-4" /> },
         { id: 'social', label: 'Social & Batch Links', icon: <Link2 className="w-4 h-4" /> },
-        { id: 'gallery', label: 'Gallery', icon: <ImageIcon className="w-4 h-4" /> },
         { id: 'notices', label: 'Notices & Courses', icon: <Bell className="w-4 h-4" /> },
-        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+        { id: 'storage', label: 'Storage Management', icon: <HardDrive className="w-4 h-4" /> },
+        { id: 'settings', label: 'Website Settings', icon: <Settings className="w-4 h-4" /> },
       ];
 
   const moreMenuTabs: AdminTab[] = [
     'batches',
+    'teachers',
     'teacherBanners',
     'applications',
     'students',
@@ -689,6 +699,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     'social',
     'gallery',
     'notices',
+    'storage',
     'settings',
   ];
   const isMoreTabActive = moreMenuTabs.includes(activeTab);
@@ -1831,8 +1842,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           )}
 
-          {/* TAB: COMPLETE BATCH MANAGEMENT & TEACHERS (PART 1) */}
-          {activeTab === 'batches' && !isTeacherOnly && (
+          {/* TAB: COMPLETE BATCH MANAGEMENT & TEACHER MANAGEMENT */}
+          {(activeTab === 'batches' || activeTab === 'teachers') && !isTeacherOnly && (
             <AdminBatchManager
               batches={batches}
               courses={courses}
@@ -1840,6 +1851,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               students={students}
               applications={applications}
               settings={settings}
+              initialSection={activeTab === 'teachers' ? 'teachers' : 'batches'}
               onToast={showToast}
             />
           )}
@@ -1906,6 +1918,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               notices={notices}
               courses={courses}
               batches={batches}
+            />
+          )}
+
+          {/* TAB: FIREBASE STORAGE & FIRESTORE MONITORING */}
+          {activeTab === 'storage' && !isTeacherOnly && (
+            <AdminStorageMonitor
+              students={students}
+              applications={applications}
+              payments={payments}
+              batches={batches}
+              courses={courses}
+              banners={banners}
+              teacherBanners={teacherBanners}
+              gallery={gallery}
+              notices={notices}
+              teachers={teachers}
+              attendance={attendance}
+              settings={settings}
+              onToast={showToast}
             />
           )}
 

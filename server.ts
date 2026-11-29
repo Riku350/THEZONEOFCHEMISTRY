@@ -53,6 +53,7 @@ interface FirebaseAppletConfig {
   projectId: string;
   apiKey: string;
   firestoreDatabaseId?: string;
+  storageBucket?: string;
 }
 
 function loadFirebaseAppletConfig(): FirebaseAppletConfig | null {
@@ -71,6 +72,7 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfig | null {
         projectId: parsed.projectId,
         apiKey: parsed.apiKey,
         firestoreDatabaseId: parsed.firestoreDatabaseId || '(default)',
+        storageBucket: parsed.storageBucket || `${parsed.projectId}.firebasestorage.app`,
       };
     } catch (err) {
       console.error(`[attendance-api] Failed to parse ${cfgPath}:`, err instanceof Error ? err.message : err);
@@ -202,6 +204,449 @@ function normalizeStudentIdServer(
     };
   }
   return { ok: true, studentId: cleaned };
+}
+
+function normalizeApplicationRefServer(
+  raw: unknown
+): { ok: true; applicationRef: string } | { ok: false; isStudentId?: boolean; error: string } {
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    return {
+      ok: false,
+      error: 'Invalid Application Reference Number. Example: ZOC2026-37460.',
+    };
+  }
+  let cleaned = String(raw).trim().toUpperCase();
+  if (cleaned.startsWith('ZOC:')) {
+    cleaned = cleaned.slice(4).trim();
+  }
+  if (!cleaned || cleaned.length < 4 || cleaned.length > 64 || !/^[A-Z0-9_\-]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      error: 'Invalid Application Reference Number. Example: ZOC2026-37460.',
+    };
+  }
+  if (/^ZOC-[0-9]{4}-[0-9]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      isStudentId: true,
+      error:
+        'You entered a Student ID — please switch to the Student ID tab or enter your Application Reference (e.g., ZOC2026-37460).',
+    };
+  }
+  return { ok: true, applicationRef: cleaned };
+}
+
+interface SanitizedPublicTrackingRecord {
+  applicationNumber: string;
+  studentId: string;
+  studentName: string;
+  fatherName: string;
+  studentClass: string;
+  course: string;
+  batch: string;
+  academicSession: string;
+  status: 'pending' | 'approved' | 'rejected';
+  admissionStage:
+    | 'Application Submitted'
+    | 'Under Review'
+    | 'Approved'
+    | 'Rejected'
+    | 'Student ID Generated';
+  studentStatus: '' | 'active' | 'suspended';
+  maskedMobile: string;
+  securityCode: string;
+  qrToken: string;
+  photoUrl: string;
+  photoDataUrl: string;
+  remarks: string;
+  submittedAt: string | null;
+  updatedAt: string | null;
+  idCardAvailable: boolean;
+}
+
+function sanitizePublicTrackingRecord(
+  raw: Record<string, unknown>,
+  fallbackMaskedMobile = ''
+): SanitizedPublicTrackingRecord {
+  const applicationNumber =
+    typeof raw.applicationNumber === 'string' && raw.applicationNumber.trim().length > 0
+      ? raw.applicationNumber.trim().toUpperCase().slice(0, 64)
+      : '';
+  const studentId =
+    typeof raw.studentId === 'string' && raw.studentId.trim().length > 0
+      ? raw.studentId.trim().toUpperCase().slice(0, 64)
+      : '';
+  const rawStatus = typeof raw.status === 'string' ? raw.status.toLowerCase() : 'pending';
+  const status: 'pending' | 'approved' | 'rejected' =
+    rawStatus === 'approved' || rawStatus === 'rejected' ? rawStatus : 'pending';
+
+  const validStages = new Set([
+    'Application Submitted',
+    'Under Review',
+    'Approved',
+    'Rejected',
+    'Student ID Generated',
+  ]);
+  const rawStage = typeof raw.admissionStage === 'string' ? raw.admissionStage : '';
+  const admissionStage = (
+    validStages.has(rawStage)
+      ? rawStage
+      : status === 'rejected'
+      ? 'Rejected'
+      : status === 'approved'
+      ? studentId
+        ? 'Student ID Generated'
+        : 'Approved'
+      : 'Application Submitted'
+  ) as SanitizedPublicTrackingRecord['admissionStage'];
+
+  const rawStuStatus = typeof raw.studentStatus === 'string' ? raw.studentStatus : '';
+  const studentStatus: '' | 'active' | 'suspended' =
+    rawStuStatus === 'active' || rawStuStatus === 'suspended' ? rawStuStatus : '';
+
+  const idCardAvailable = status === 'approved' && Boolean(studentId) && studentStatus !== 'suspended';
+
+  return {
+    applicationNumber,
+    studentId,
+    studentName:
+      typeof raw.studentName === 'string' && raw.studentName.trim().length > 0
+        ? raw.studentName.trim().slice(0, 120)
+        : 'Student',
+    fatherName:
+      typeof raw.fatherName === 'string' && raw.fatherName.trim().length > 0
+        ? raw.fatherName.trim().slice(0, 120)
+        : '—',
+    studentClass:
+      typeof raw.studentClass === 'string' && raw.studentClass.trim().length > 0
+        ? raw.studentClass.trim().slice(0, 40)
+        : '—',
+    course:
+      typeof raw.course === 'string' && raw.course.trim().length > 0
+        ? raw.course.trim().slice(0, 100)
+        : 'Chemistry',
+    batch:
+      typeof raw.batch === 'string' && raw.batch.trim().length > 0
+        ? raw.batch.trim().slice(0, 80)
+        : 'Regular Batch',
+    academicSession:
+      typeof raw.academicSession === 'string' && raw.academicSession.trim().length > 0
+        ? raw.academicSession.trim().slice(0, 40)
+        : '2026–2027',
+    status,
+    admissionStage,
+    studentStatus,
+    maskedMobile:
+      typeof raw.maskedMobile === 'string' && raw.maskedMobile.trim().length > 0
+        ? raw.maskedMobile.trim().slice(0, 20)
+        : fallbackMaskedMobile || '******',
+    securityCode:
+      idCardAvailable && typeof raw.securityCode === 'string'
+        ? raw.securityCode.trim().slice(0, 4)
+        : '',
+    qrToken:
+      idCardAvailable && typeof raw.qrToken === 'string' && raw.qrToken.trim().length > 0
+        ? raw.qrToken.trim().slice(0, 120)
+        : idCardAvailable
+        ? `ZOC:${studentId}`
+        : '',
+    photoUrl: typeof raw.photoUrl === 'string' ? raw.photoUrl.trim().slice(0, 2000) : '',
+    photoDataUrl:
+      typeof raw.photoDataUrl === 'string' && raw.photoDataUrl.startsWith('data:image/')
+        ? raw.photoDataUrl.slice(0, 250000)
+        : '',
+    remarks: typeof raw.remarks === 'string' ? raw.remarks.trim().slice(0, 500) : '',
+    submittedAt: typeof raw.submittedAt === 'string' ? raw.submittedAt : null,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    idCardAvailable,
+  };
+}
+
+async function resolveTrackingProfileServer(params: {
+  applicationNumber?: string;
+  studentIdHint?: string;
+  knownMobile10?: string;
+  maskedMobile?: string;
+}): Promise<SanitizedPublicTrackingRecord | null> {
+  const appNo = params.applicationNumber
+    ? sanitizeDocKeySegment(params.applicationNumber.trim().toUpperCase())
+    : '';
+  const stuId = params.studentIdHint
+    ? sanitizeDocKeySegment(params.studentIdHint.trim().toUpperCase())
+    : '';
+  const mobile10 = params.knownMobile10 || '';
+  const fallbackMask =
+    params.maskedMobile || (mobile10.length === 10 ? `******${mobile10.slice(-4)}` : '******');
+
+  // 1. Deterministic composite key (works immediately for ALL existing records when mobile is known)
+  if (appNo && mobile10.length === 10) {
+    const profKey = `prof_${sha256HexServer(`${appNo}:${mobile10}`)}`;
+    const profDoc = await fetchFirestorePublicDoc('studentTrackingProfiles', profKey);
+    if (profDoc.exists) {
+      return sanitizePublicTrackingRecord(profDoc.data, fallbackMask);
+    }
+    const statusKey = sanitizeDocKeySegment(`${appNo}_${mobile10}`);
+    const statusDoc = await fetchFirestorePublicDoc('applicationStatus', statusKey);
+    if (statusDoc.exists) {
+      return sanitizePublicTrackingRecord(statusDoc.data, fallbackMask);
+    }
+  }
+
+  // 2. Deterministic Application Reference profile key (new + backfilled records)
+  if (appNo) {
+    const appKey = `app_${sha256HexServer(appNo)}`;
+    const appProfDoc = await fetchFirestorePublicDoc('studentTrackingProfiles', appKey);
+    if (appProfDoc.exists) {
+      return sanitizePublicTrackingRecord(appProfDoc.data, fallbackMask);
+    }
+  }
+
+  // 3. Deterministic Student ID profile key (new + backfilled approved records)
+  if (stuId) {
+    const stuKey = `stu_${sha256HexServer(stuId)}`;
+    const stuProfDoc = await fetchFirestorePublicDoc('studentTrackingProfiles', stuKey);
+    if (stuProfDoc.exists) {
+      return sanitizePublicTrackingRecord(stuProfDoc.data, fallbackMask);
+    }
+  }
+
+  // 4. Direct raw document key fallback (legacy manual documents if any)
+  if (appNo) {
+    const rawDoc = await fetchFirestorePublicDoc('studentTrackingProfiles', appNo);
+    if (rawDoc.exists) {
+      return sanitizePublicTrackingRecord(rawDoc.data, fallbackMask);
+    }
+  }
+
+  // 5. Fallback to attendanceLookupIndex for approved students already backfilled into attendance index
+  if (stuId) {
+    const attIdKey = `attid_${sha256HexServer(stuId)}`;
+    const attDoc = await fetchFirestorePublicDoc('attendanceLookupIndex', attIdKey);
+    if (attDoc.exists && Array.isArray(attDoc.data.entries)) {
+      const match = (attDoc.data.entries as Array<Record<string, unknown>>).find(
+        (e) => typeof e?.studentId === 'string' && e.studentId.trim().toUpperCase() === stuId
+      );
+      if (match) {
+        return sanitizePublicTrackingRecord(
+          {
+            applicationNumber: appNo || stuId,
+            studentId: stuId,
+            studentName: match.studentName,
+            fatherName: match.fatherName,
+            studentClass: match.studentClass,
+            course: match.course,
+            batch: match.batch,
+            academicSession: '2026–2027',
+            status: 'approved',
+            admissionStage: 'Student ID Generated',
+            studentStatus: 'active',
+            maskedMobile: match.maskedMobile || fallbackMask,
+            qrToken: `ZOC:${stuId}`,
+            photoUrl: match.photoUrl || '',
+            photoDataUrl: match.photoDataUrl || '',
+          },
+          fallbackMask
+        );
+      }
+    }
+  }
+
+  return null;
+}
+
+const OWNER_ADMIN_EMAIL_SERVER = 'rikudatabackup@gmail.com';
+
+async function verifyAdminBearerToken(
+  authHeader: string | undefined
+): Promise<{ ok: true; uid: string; email: string } | { ok: false; status: number; error: string }> {
+  if (!FIREBASE_CONFIG) {
+    return { ok: false, status: 503, error: 'Firebase configuration missing on server.' };
+  }
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Admin authorization token is required.' };
+  }
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  if (!idToken || idToken.length < 20) {
+    return { ok: false, status: 401, error: 'Invalid authorization token.' };
+  }
+
+  // 1. Verify Firebase ID token via Identity Toolkit REST API (works on all tiers without IAM keys)
+  const lookupUrl = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+    FIREBASE_CONFIG.apiKey
+  )}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(lookupUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ idToken }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: 401, error: 'Invalid or expired Firebase session token.' };
+    }
+    const json = (await res.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = Array.isArray(json.users) ? json.users[0] : null;
+    if (!user?.localId || !user.email || !user.emailVerified) {
+      return { ok: false, status: 403, error: 'Verified admin email is required.' };
+    }
+
+    if (user.email.toLowerCase() === OWNER_ADMIN_EMAIL_SERVER.toLowerCase()) {
+      return { ok: true, uid: user.localId, email: user.email };
+    }
+
+    // 2. Check /admins/{uid} in Firestore using the caller's own Firebase ID token (subject to firestore.rules)
+    const dbId = encodeURIComponent(FIREBASE_CONFIG.firestoreDatabaseId || '(default)');
+    const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_CONFIG.projectId
+    )}/databases/${dbId}/documents/admins/${encodeURIComponent(user.localId)}`;
+    const adminRes = await fetch(adminDocUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}`, Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (adminRes.ok) {
+      return { ok: true, uid: user.localId, email: user.email };
+    }
+    return { ok: false, status: 403, error: 'Administrator privileges are required.' };
+  } catch (err) {
+    console.error('[admin-auth] Token verification error:', err instanceof Error ? err.message : err);
+    return { ok: false, status: 503, error: 'Authentication verification temporarily unavailable.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchGcpMetadataAccessToken(): Promise<string | null> {
+  if (process.env.GCP_MONITORING_ACCESS_TOKEN && process.env.GCP_MONITORING_ACCESS_TOKEN.trim().length > 20) {
+    return process.env.GCP_MONITORING_ACCESS_TOKEN.trim();
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch(
+      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+      {
+        method: 'GET',
+        headers: { 'Metadata-Flavor': 'Google' },
+        signal: controller.signal,
+      }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as { access_token?: string };
+    return typeof json.access_token === 'string' && json.access_token.length > 10
+      ? json.access_token
+      : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface CloudMonitoringSeriesPoint {
+  interval?: { endTime?: string; startTime?: string };
+  value?: { int64Value?: string; doubleValue?: number };
+}
+
+async function queryCloudMonitoringMetric(params: {
+  projectId: string;
+  accessToken: string;
+  metricType: string;
+  startTimeIso: string;
+  endTimeIso: string;
+  alignmentPeriodSeconds: number;
+  aligner: 'ALIGN_SUM' | 'ALIGN_MEAN';
+  extraFilter?: string;
+}): Promise<{
+  ok: true;
+  total: number;
+  latest: number | null;
+  dailySeries: Array<{ date: string; value: number }>;
+} | { ok: false; status: number; message: string }> {
+  const filterParts = [`metric.type="${params.metricType}"`];
+  if (params.extraFilter) filterParts.push(params.extraFilter);
+  const qs = new URLSearchParams({
+    filter: filterParts.join(' AND '),
+    'interval.startTime': params.startTimeIso,
+    'interval.endTime': params.endTimeIso,
+    'aggregation.alignmentPeriod': `${params.alignmentPeriodSeconds}s`,
+    'aggregation.perSeriesAligner': params.aligner,
+    'aggregation.crossSeriesReducer': 'REDUCE_SUM',
+  });
+  const url = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(
+    params.projectId
+  )}/timeSeries?${qs.toString()}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return {
+        ok: false,
+        status: res.status,
+        message: errBody.slice(0, 240) || `HTTP ${res.status}`,
+      };
+    }
+    const json = (await res.json()) as {
+      timeSeries?: Array<{ points?: CloudMonitoringSeriesPoint[] }>;
+    };
+    const seriesList = Array.isArray(json.timeSeries) ? json.timeSeries : [];
+    const byDate = new Map<string, number>();
+    let total = 0;
+    let latest: number | null = null;
+    let latestMs = -1;
+
+    for (const s of seriesList) {
+      const points = Array.isArray(s.points) ? s.points : [];
+      for (const p of points) {
+        const rawNum =
+          p.value?.int64Value !== undefined
+            ? Number(p.value.int64Value)
+            : p.value?.doubleValue !== undefined
+            ? Number(p.value.doubleValue)
+            : 0;
+        const val = Number.isFinite(rawNum) ? rawNum : 0;
+        total += val;
+        const endIso = p.interval?.endTime || '';
+        const endMs = endIso ? Date.parse(endIso) : 0;
+        if (endMs >= latestMs) {
+          latestMs = endMs;
+          latest = val;
+        }
+        if (endIso) {
+          const dayKey = endIso.slice(0, 10);
+          byDate.set(dayKey, (byDate.get(dayKey) || 0) + val);
+        }
+      }
+    }
+
+    const dailySeries = Array.from(byDate.entries())
+      .map(([date, value]) => ({ date, value: Math.round(value) }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    return { ok: true, total: Math.round(total), latest: latest !== null ? Math.round(latest) : null, dailySeries };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      message: err instanceof Error ? err.message : 'Monitoring API request failed',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function sanitizeDocKeySegment(raw: string): string {
@@ -638,7 +1083,7 @@ async function startServer(): Promise<void> {
           res.setHeader('Vary', 'Origin');
           res.setHeader('Access-Control-Allow-Credentials', 'true');
           res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-Requested-With');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, X-Requested-With');
         }
       } catch {
         // Ignore malformed Origin header
@@ -787,6 +1232,491 @@ async function startServer(): Promise<void> {
   });
 
 
+
+  // -------------------------------------------------------------------------
+  // 2. Permanent Unified Admission Tracking Search API (3 Modes, Zero Fee/PII Leak)
+  // -------------------------------------------------------------------------
+  app.post('/api/tracking/search', async (req: Request, res: Response) => {
+    const rawMode = typeof req.body?.mode === 'string' ? req.body.mode.trim() : '';
+    const rawQuery = req.body?.query;
+    const rawLegacyMobile = req.body?.legacyMobile;
+
+    const modeNormalized =
+      rawMode === 'mobile' || rawMode === 'studentId' || rawMode === 'applicationRef' || rawMode === 'id'
+        ? rawMode
+        : '';
+
+    if (!modeNormalized) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_MODE',
+        error: 'Invalid search mode. Choose Registered Mobile, Student ID, or Application Reference.',
+      });
+      return;
+    }
+
+    // Resolve effective mode (auto-detect Student ID vs Application Ref for legacy mode='id')
+    let effectiveMode: 'mobile' | 'studentId' | 'applicationRef' =
+      modeNormalized === 'id' ? 'studentId' : modeNormalized;
+    if (modeNormalized === 'id') {
+      const upper = String(rawQuery ?? '').trim().toUpperCase().replace(/^ZOC:/, '');
+      if (/^ZOC[0-9]{4}-[0-9]+$/.test(upper)) {
+        effectiveMode = 'applicationRef';
+      }
+    }
+
+    let normalizedMobile = '';
+    let normalizedStudentId = '';
+    let normalizedAppRef = '';
+    let normalizedLegacyMobile = '';
+
+    if (effectiveMode === 'mobile') {
+      const check = normalizeIndianMobileServer(rawQuery);
+      if (!check.ok) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_MOBILE',
+          error: check.error,
+        });
+        return;
+      }
+      normalizedMobile = check.mobile10;
+    } else if (effectiveMode === 'studentId') {
+      const check = normalizeStudentIdServer(rawQuery);
+      if (!check.ok) {
+        res.status(400).json({
+          ok: false,
+          code: check.isApplicationNumber ? 'APPLICATION_NUMBER_NOT_STUDENT_ID' : 'INVALID_STUDENT_ID',
+          error: check.error,
+        });
+        return;
+      }
+      normalizedStudentId = check.studentId;
+    } else {
+      const check = normalizeApplicationRefServer(rawQuery);
+      if (!check.ok) {
+        res.status(400).json({
+          ok: false,
+          code: check.isStudentId ? 'STUDENT_ID_NOT_APPLICATION_REF' : 'INVALID_APPLICATION_REF',
+          error: check.error,
+        });
+        return;
+      }
+      normalizedAppRef = check.applicationRef;
+    }
+
+    if (rawLegacyMobile !== undefined && rawLegacyMobile !== null && String(rawLegacyMobile).trim() !== '') {
+      const legCheck = normalizeIndianMobileServer(rawLegacyMobile);
+      if (!legCheck.ok) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_MOBILE',
+          error: legCheck.error,
+        });
+        return;
+      }
+      normalizedLegacyMobile = legCheck.mobile10;
+    }
+
+    // Server-side sliding-window rate limiting
+    const ip = getClientIp(req);
+    const verdict = checkSlidingWindow(
+      searchBuckets,
+      `${ip}:admission_search`,
+      SEARCH_WINDOW_MS,
+      25
+    );
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: `Too many search attempts. Please wait ${verdict.retryAfterSeconds} seconds before trying again.`,
+        retryAfterSeconds: verdict.retryAfterSeconds,
+      });
+      return;
+    }
+
+    try {
+      const resolvedMap = new Map<string, SanitizedPublicTrackingRecord>();
+
+      if (effectiveMode === 'mobile') {
+        const mobKey = `mob_${sha256HexServer(normalizedMobile)}`;
+        const mobIdxDoc = await fetchFirestorePublicDoc('trackingIndex', mobKey);
+        const masked = `******${normalizedMobile.slice(-4)}`;
+
+        if (mobIdxDoc.exists && Array.isArray(mobIdxDoc.data.entries)) {
+          const entries = mobIdxDoc.data.entries as Array<Record<string, unknown>>;
+          for (const entry of entries) {
+            const appNo =
+              typeof entry?.applicationNumber === 'string'
+                ? sanitizeDocKeySegment(entry.applicationNumber.trim().toUpperCase())
+                : '';
+            if (!appNo) continue;
+            const resolved = await resolveTrackingProfileServer({
+              applicationNumber: appNo,
+              knownMobile10: normalizedMobile,
+              maskedMobile: masked,
+            });
+            if (resolved) {
+              resolvedMap.set(resolved.applicationNumber || appNo, resolved);
+            }
+          }
+        }
+
+        // Safety net: also check attendanceLookupIndex for approved students linked to this mobile
+        if (resolvedMap.size === 0) {
+          const attMobKey = `attmob_${sha256HexServer(normalizedMobile)}`;
+          const attDoc = await fetchFirestorePublicDoc('attendanceLookupIndex', attMobKey);
+          if (attDoc.exists && Array.isArray(attDoc.data.entries)) {
+            for (const rawEntry of attDoc.data.entries as Array<Record<string, unknown>>) {
+              const sid =
+                typeof rawEntry?.studentId === 'string'
+                  ? sanitizeDocKeySegment(rawEntry.studentId.trim().toUpperCase())
+                  : '';
+              if (!sid) continue;
+              const rec = await resolveTrackingProfileServer({
+                studentIdHint: sid,
+                knownMobile10: normalizedMobile,
+                maskedMobile: masked,
+              });
+              if (rec) {
+                resolvedMap.set(rec.studentId || sid, rec);
+              }
+            }
+          }
+        }
+
+        const records = Array.from(resolvedMap.values());
+        if (records.length === 0) {
+          res.status(404).json({
+            ok: false,
+            code: 'APPLICATION_NOT_FOUND',
+            error: 'Application Not Found.',
+          });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          mode: effectiveMode,
+          maskedMobile: masked,
+          records,
+        });
+        return;
+      }
+
+      // Mode: studentId OR applicationRef
+      const code = effectiveMode === 'studentId' ? normalizedStudentId : normalizedAppRef;
+      const codeKey = `id_${sha256HexServer(sanitizeDocKeySegment(code))}`;
+      const idxDoc = await fetchFirestorePublicDoc('trackingIndex', codeKey);
+
+      if (idxDoc.exists && Array.isArray(idxDoc.data.entries) && idxDoc.data.entries.length > 0) {
+        const maskedMobile =
+          typeof idxDoc.data.maskedMobile === 'string' ? idxDoc.data.maskedMobile : '******';
+        const expectedMobileHash =
+          typeof idxDoc.data.mobileHash === 'string' ? idxDoc.data.mobileHash : '';
+
+        if (normalizedLegacyMobile && expectedMobileHash) {
+          const suppliedHash = sha256HexServer(normalizedLegacyMobile);
+          if (suppliedHash !== expectedMobileHash) {
+            res.status(400).json({
+              ok: false,
+              code: 'MOBILE_MISMATCH',
+              error: `Registered mobile mismatch. Please enter the 10-digit mobile number ending in ${maskedMobile.slice(-4)}.`,
+            });
+            return;
+          }
+        }
+
+        const entries = idxDoc.data.entries as Array<Record<string, unknown>>;
+        for (const entry of entries) {
+          const appNo =
+            typeof entry?.applicationNumber === 'string'
+              ? sanitizeDocKeySegment(entry.applicationNumber.trim().toUpperCase())
+              : '';
+          const rec = await resolveTrackingProfileServer({
+            applicationNumber: appNo || (effectiveMode === 'applicationRef' ? code : ''),
+            studentIdHint: effectiveMode === 'studentId' ? code : '',
+            knownMobile10: normalizedLegacyMobile,
+            maskedMobile,
+          });
+          if (rec) {
+            resolvedMap.set(rec.applicationNumber || rec.studentId || code, rec);
+          }
+        }
+
+        const records = Array.from(resolvedMap.values());
+        if (records.length > 0) {
+          res.json({
+            ok: true,
+            mode: effectiveMode,
+            maskedMobile,
+            records,
+          });
+          return;
+        }
+
+        // Record exists in trackingIndex (legacy pre-backfill document keyed only by prof_sha256(appNo:mobile))
+        const firstEntry = entries[0];
+        res.json({
+          ok: true,
+          mode: effectiveMode,
+          maskedMobile,
+          needsLegacyMobileConfirmation: true,
+          indexSummary: {
+            applicationNumber:
+              typeof firstEntry?.applicationNumber === 'string'
+                ? firstEntry.applicationNumber
+                : effectiveMode === 'applicationRef'
+                ? code
+                : '',
+            course: typeof firstEntry?.course === 'string' ? firstEntry.course : 'Chemistry',
+            admissionStage:
+              typeof firstEntry?.admissionStage === 'string'
+                ? firstEntry.admissionStage
+                : 'Application Submitted',
+            hasStudentId: Boolean(firstEntry?.hasStudentId),
+            maskedMobile,
+          },
+          records: [],
+        });
+        return;
+      }
+
+      // Direct profile resolution even if trackingIndex entry is absent
+      const directRec = await resolveTrackingProfileServer({
+        applicationNumber: effectiveMode === 'applicationRef' ? code : '',
+        studentIdHint: effectiveMode === 'studentId' ? code : '',
+        knownMobile10: normalizedLegacyMobile,
+      });
+      if (directRec) {
+        res.json({
+          ok: true,
+          mode: effectiveMode,
+          maskedMobile: directRec.maskedMobile,
+          records: [directRec],
+        });
+        return;
+      }
+
+      res.status(404).json({
+        ok: false,
+        code: 'APPLICATION_NOT_FOUND',
+        error: 'Application Not Found.',
+      });
+    } catch (err) {
+      console.error(
+        `[tracking-search] upstream error mode=${effectiveMode}:`,
+        err instanceof Error ? err.message : err
+      );
+      res.status(503).json({
+        ok: false,
+        code: 'SERVICE_UNAVAILABLE',
+        error: 'Temporary Server Error. Please try again in a moment.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 3. Admin-Only Live Firebase / Cloud Monitoring Metrics Endpoint
+  // -------------------------------------------------------------------------
+  app.post('/api/admin/monitoring', async (req: Request, res: Response) => {
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({
+        ok: false,
+        code: authCheck.status === 401 ? 'UNAUTHORIZED' : authCheck.status === 403 ? 'FORBIDDEN' : 'SERVICE_UNAVAILABLE',
+        error: authCheck.error,
+      });
+      return;
+    }
+
+    if (!FIREBASE_CONFIG) {
+      res.status(503).json({
+        ok: false,
+        code: 'CONFIG_MISSING',
+        error: 'Firebase configuration is unavailable.',
+      });
+      return;
+    }
+
+    const rawCap = process.env.STORAGE_CAPACITY_BYTES;
+    const parsedCap = rawCap ? Number(rawCap) : NaN;
+    const configuredCapacityBytes =
+      Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
+
+    const syncedAt = new Date().toISOString();
+    const gcpToken = await fetchGcpMetadataAccessToken();
+
+    const requiredSetup = [
+      'Enable Cloud Monitoring API (monitoring.googleapis.com) in Google Cloud Console for this project.',
+      'Grant IAM role "Monitoring Viewer" (roles/monitoring.viewer) to the Cloud Run runtime service account.',
+      'Optional: Set STORAGE_CAPACITY_BYTES environment variable if your billing plan enforces a fixed storage cap.',
+    ];
+
+    if (!gcpToken) {
+      res.json({
+        ok: true,
+        projectId: FIREBASE_CONFIG.projectId,
+        databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+        storageBucket: FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`,
+        syncedAt,
+        configuredCapacityBytes,
+        cloudMonitoringAvailable: false,
+        cloudMonitoringReason:
+          'Google Cloud Monitoring OAuth credentials are not exposed in this runtime environment. Live Firestore document counts and Storage file metadata remain active via Firebase Admin session.',
+        requiredSetup,
+        firestoreOps: null,
+        gcsMetrics: null,
+      });
+      return;
+    }
+
+    const now = new Date();
+    const endIso = now.toISOString();
+    const start24hIso = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const start30dIso = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    const [
+      reads24h,
+      writes24h,
+      deletes24h,
+      reads30d,
+      writes30d,
+      deletes30d,
+      gcsBytes,
+      gcsObjects,
+    ] = await Promise.all([
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'firestore.googleapis.com/document/read_count',
+        startTimeIso: start24hIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_SUM',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'firestore.googleapis.com/document/write_count',
+        startTimeIso: start24hIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_SUM',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'firestore.googleapis.com/document/delete_count',
+        startTimeIso: start24hIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_SUM',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'firestore.googleapis.com/document/read_count',
+        startTimeIso: start30dIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_SUM',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'firestore.googleapis.com/document/write_count',
+        startTimeIso: start30dIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_SUM',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'firestore.googleapis.com/document/delete_count',
+        startTimeIso: start30dIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_SUM',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'storage.googleapis.com/storage/total_bytes',
+        startTimeIso: start30dIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_MEAN',
+      }),
+      queryCloudMonitoringMetric({
+        projectId: FIREBASE_CONFIG.projectId,
+        accessToken: gcpToken,
+        metricType: 'storage.googleapis.com/storage/object_count',
+        startTimeIso: start24hIso,
+        endTimeIso: endIso,
+        alignmentPeriodSeconds: 86400,
+        aligner: 'ALIGN_MEAN',
+      }),
+    ]);
+
+    const firestoreAnyOk = reads24h.ok || writes24h.ok || deletes24h.ok || reads30d.ok;
+    const gcsAnyOk = gcsBytes.ok || gcsObjects.ok;
+
+    if (!firestoreAnyOk && !gcsAnyOk) {
+      const firstErr = !reads24h.ok
+        ? `Cloud Monitoring API returned HTTP ${reads24h.status}: ${reads24h.message}`
+        : 'Cloud Monitoring API is not enabled or lacks Monitoring Viewer permission.';
+      res.json({
+        ok: true,
+        projectId: FIREBASE_CONFIG.projectId,
+        databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+        storageBucket: FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`,
+        syncedAt,
+        configuredCapacityBytes,
+        cloudMonitoringAvailable: false,
+        cloudMonitoringReason: firstErr,
+        requiredSetup,
+        firestoreOps: null,
+        gcsMetrics: null,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      projectId: FIREBASE_CONFIG.projectId,
+      databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+      storageBucket: FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`,
+      syncedAt,
+      configuredCapacityBytes,
+      cloudMonitoringAvailable: true,
+      cloudMonitoringReason: '',
+      requiredSetup: [],
+      firestoreOps: firestoreAnyOk
+        ? {
+            reads24h: reads24h.ok ? reads24h.total : null,
+            writes24h: writes24h.ok ? writes24h.total : null,
+            deletes24h: deletes24h.ok ? deletes24h.total : null,
+            reads30d: reads30d.ok ? reads30d.total : null,
+            writes30d: writes30d.ok ? writes30d.total : null,
+            deletes30d: deletes30d.ok ? deletes30d.total : null,
+            dailyReads: reads30d.ok ? reads30d.dailySeries : [],
+            dailyWrites: writes30d.ok ? writes30d.dailySeries : [],
+            dailyDeletes: deletes30d.ok ? deletes30d.dailySeries : [],
+          }
+        : null,
+      gcsMetrics: gcsAnyOk
+        ? {
+            totalBytes: gcsBytes.ok ? gcsBytes.latest : null,
+            objectCount: gcsObjects.ok ? gcsObjects.latest : null,
+            dailyBytes: gcsBytes.ok ? gcsBytes.dailySeries : [],
+          }
+        : null,
+    });
+  });
 
   // -------------------------------------------------------------------------
   // 4. Direct No-OTP Student Attendance Search API (Rate-Limited, Minimal PII)
