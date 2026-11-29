@@ -218,7 +218,7 @@ export async function resolveMediaSource(
 
 /**
  * Generates a compact passport photo JPEG data URL (<= 140KB) suitable for
- * the OTP-verified student tracking profile & Digital ID Card download.
+ * the student tracking profile.
  */
 export async function compressPassportThumbnail(file: File): Promise<string> {
   if (!file.type.startsWith('image/')) return '';

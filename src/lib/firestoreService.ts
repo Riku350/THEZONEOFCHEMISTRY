@@ -144,16 +144,26 @@ export function sanitizeId(raw: string): string {
 }
 
 export function cleanPhone(raw: unknown): string {
-  const str = String(raw ?? '').trim();
+  const str = String(raw ?? '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .trim();
   if (!str) return '';
   let compact = str.replace(/[\s\-().]+/g, '');
-  if (compact.startsWith('+91')) {
-    compact = compact.slice(3);
-  } else if (compact.startsWith('0091')) {
-    compact = compact.slice(4);
-  } else if (compact.startsWith('91') && compact.length === 12) {
+  if (compact.startsWith('+')) {
+    compact = compact.slice(1);
+  }
+  if (compact.startsWith('00')) {
     compact = compact.slice(2);
-  } else if (compact.startsWith('0') && compact.length === 11) {
+  }
+  if (compact.startsWith('091') && compact.length >= 13) {
+    compact = compact.slice(3);
+  } else if (
+    compact.startsWith('91') &&
+    (compact.length === 12 || (compact.length === 13 && compact[2] === '0'))
+  ) {
+    compact = compact.slice(2);
+  }
+  if (compact.startsWith('0') && compact.length === 11) {
     compact = compact.slice(1);
   }
   const digitsOnly = compact.replace(/[^0-9]/g, '');
@@ -163,7 +173,9 @@ export function cleanPhone(raw: unknown): string {
 export function normalizeIndianMobile(
   raw: unknown
 ): { ok: true; mobile10: string } | { ok: false; error: string } {
-  const str = String(raw ?? '').trim();
+  const str = String(raw ?? '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .trim();
   if (!str) {
     return {
       ok: false,
@@ -171,13 +183,21 @@ export function normalizeIndianMobile(
     };
   }
   let compact = str.replace(/[\s\-().]+/g, '');
-  if (compact.startsWith('+91')) {
-    compact = compact.slice(3);
-  } else if (compact.startsWith('0091')) {
-    compact = compact.slice(4);
-  } else if (compact.startsWith('91') && compact.length === 12) {
+  if (compact.startsWith('+')) {
+    compact = compact.slice(1);
+  }
+  if (compact.startsWith('00')) {
     compact = compact.slice(2);
-  } else if (compact.startsWith('0') && compact.length === 11) {
+  }
+  if (compact.startsWith('091') && compact.length >= 13) {
+    compact = compact.slice(3);
+  } else if (
+    compact.startsWith('91') &&
+    (compact.length === 12 || (compact.length === 13 && compact[2] === '0'))
+  ) {
+    compact = compact.slice(2);
+  }
+  if (compact.startsWith('0') && compact.length === 11) {
     compact = compact.slice(1);
   }
   if (!/^[6-9][0-9]{9}$/.test(compact)) {
@@ -681,7 +701,7 @@ export async function trackApplicationStatus(
 
 /**
  * Public zero-PII lookup by Student ID or Application Number.
- * Returns only non-sensitive metadata + masked mobile hash for OTP verification.
+ * Returns only non-sensitive metadata and masked mobile reference (no OTP required).
  */
 export async function lookupTrackingIndexById(rawId: string): Promise<TrackingIndexDoc | null> {
   const normalized = sanitizeId(rawId.trim().toUpperCase());
@@ -714,8 +734,8 @@ export async function lookupTrackingIndexByMobile(rawMobile: string): Promise<Tr
 }
 
 /**
- * Fetches the official StudentTrackingProfile strictly AFTER OTP verification
- * using the unguessable SHA-256 profile key derived from applicationNumber + verifiedMobile.
+ * Fetches the official StudentTrackingProfile using the deterministic SHA-256 profile key
+ * derived from applicationNumber + normalized 10-digit mobile.
  */
 export async function fetchVerifiedTrackingProfile(
   applicationNumber: string,
@@ -3189,6 +3209,8 @@ export function subscribeTeacherCollections(
   handlers: {
     onBatches: (items: BatchItem[]) => void;
     onStudents?: (items: StudentRecord[]) => void;
+    onAttendance?: (items: AttendanceRecord[]) => void;
+    onAttendanceHolidays?: (items: AttendanceHoliday[]) => void;
     onTeacherBanners: (items: TeacherBannerItem[]) => void;
     onSettings: (settings: InstituteSettings) => void;
     onError?: (err: Error) => void;
@@ -3253,6 +3275,42 @@ export function subscribeTeacherCollections(
           onStudents(items);
         },
         (err) => report(err, 'students')
+      )
+    );
+  }
+
+  if (handlers.onAttendance) {
+    const onAttendance = handlers.onAttendance;
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'attendance'),
+        (snap) => {
+          const items = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }) as AttendanceRecord)
+            .sort((a, b) => {
+              const dateCmp = b.attendanceDate.localeCompare(a.attendanceDate);
+              if (dateCmp !== 0) return dateCmp;
+              return (toEpochMs(b.updatedAt) || 0) - (toEpochMs(a.updatedAt) || 0);
+            });
+          onAttendance(items);
+        },
+        (err) => report(err, 'attendance')
+      )
+    );
+  }
+
+  if (handlers.onAttendanceHolidays) {
+    const onHolidays = handlers.onAttendanceHolidays;
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'attendanceHolidays'),
+        (snap) => {
+          const items = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() }) as AttendanceHoliday)
+            .sort((a, b) => b.date.localeCompare(a.date));
+          onHolidays(items);
+        },
+        (err) => report(err, 'attendanceHolidays')
       )
     );
   }
@@ -3515,16 +3573,21 @@ export async function syncStudentPublicAttendanceYear(
   }
 }
 
+export type ScannerAttendanceMode = 'ENTRY' | 'EXIT';
+
 export type QrAttendanceOutcome =
   | 'MARKED_PRESENT'
   | 'EXIT_RECORDED'
   | 'ALREADY_PRESENT'
+  | 'ALREADY_EXITED'
+  | 'NO_ACTIVE_ENTRY'
   | 'REJECTED_SUSPENDED'
   | 'REJECTED_PENDING'
   | 'REJECTED_INVALID';
 
 export interface QrAttendanceResult {
   outcome: QrAttendanceOutcome;
+  scanMode?: ScannerAttendanceMode;
   title: string;
   message: string;
   scannedCode: string;
@@ -3539,32 +3602,72 @@ export interface QrAttendanceResult {
   latencyMs?: number;
 }
 
+function normalizeQrStudentCode(rawText: string): { cleanedRaw: string; extractedId: string; isIdSafe: boolean } {
+  const cleanedRaw = rawText
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .trim()
+    .slice(0, 180);
+  const withoutPrefix = /^ZOC:/i.test(cleanedRaw) ? cleanedRaw.slice(4).trim() : cleanedRaw;
+  const extractedId = withoutPrefix.replace(/\s+/g, '').toUpperCase();
+  const isIdSafe = /^[a-zA-Z0-9_\-]{3,128}$/.test(extractedId);
+  return { cleanedRaw, extractedId, isIdSafe };
+}
+
+async function findExistingTodayAttendanceIdFallback(
+  studentId: string,
+  istDate: string,
+  excludeAttendanceId: string
+): Promise<string | null> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'attendance'), where('studentId', '==', studentId))
+    );
+    let activeOpenId: string | null = null;
+    let completedId: string | null = null;
+    snap.forEach((docSnap) => {
+      if (docSnap.id === excludeAttendanceId) return;
+      const data = docSnap.data() as AttendanceRecord;
+      if (data.attendanceDate !== istDate) return;
+      if (data.attendanceStatus === 'Present' && toEpochMs(data.entryTime)) {
+        if (!toEpochMs(data.exitTime)) {
+          activeOpenId = docSnap.id;
+        } else if (!completedId) {
+          completedId = docSnap.id;
+        }
+      }
+    });
+    return activeOpenId || completedId;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Ultra-Fast Automatic Continuous QR Attendance Transaction:
- * - Uses pre-synced server IST clock offset (0ms blocking HTTP latency) while
- *   Firestore security rules strictly enforce serverTimestamp() (`request.time`)
- * - Fetches only the required /students/{studentId} and /attendance/{attendanceId}
- *   documents inside a single atomic Firestore transaction (parallelized in 1 RTT
- *   when a speculative batch hint is available — hints are never trusted for auth)
- * - Strictly verifies student exists and status === 'active' against Firebase
- * - Guarantees max one valid attendance record per student per batch per day
- * - Optionally records separate Exit time when enabled by admin (60s anti-bounce)
- * - Runs scan audit logging and public attendance sync non-blockingly after commit
+ * Atomic QR Attendance Transaction (Strict Manual ENTRY / EXIT Mode):
+ * - ENTRY mode (actionMode = 'entry'):
+ *   - Creates today's attendance session (Asia/Kolkata date) with serverTimestamp() entryTime
+ *   - Never records exitTime
+ *   - Prevents duplicate entry if an open or completed session already exists today
+ * - EXIT mode (actionMode = 'exit'):
+ *   - Delegates to recordStudentExitTransaction (never creates a new entry)
  */
 export async function recordQrAttendanceTransaction(
   rawQrText: string,
   batches: BatchItem[],
   adminEmail: string,
-  enableExitTracking = false,
-  studentBatchHintMap?: Map<string, string>
+  _enableExitTracking = true,
+  studentBatchHintMap?: Map<string, string>,
+  actionMode: 'entry' | 'exit' = 'entry'
 ): Promise<QrAttendanceResult> {
+  if (actionMode === 'exit') {
+    return recordStudentExitTransaction(rawQrText, batches, adminEmail, studentBatchHintMap);
+  }
+
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const elapsed = () =>
     Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
 
-  const cleanedRaw = rawQrText.trim().slice(0, 180);
-  const extractedId = cleanedRaw.startsWith('ZOC:') ? cleanedRaw.slice(4).trim() : cleanedRaw;
-  const isIdSafe = /^[a-zA-Z0-9_\-]{3,128}$/.test(extractedId);
+  const { cleanedRaw, extractedId, isIdSafe } = normalizeQrStudentCode(rawQrText);
 
   const serverIst = getSyncedServerIstNow();
   const istDate = serverIst.date;
@@ -3592,9 +3695,10 @@ export async function recordQrAttendanceTransaction(
 
   if (!isIdSafe) {
     const msg = 'Not a valid institute Student ID QR code.';
-    writeScanAudit('INVALID', msg);
+    writeScanAudit('INVALID', `[ENTRY] ${msg}`);
     return {
       outcome: 'REJECTED_INVALID',
+      scanMode: 'ENTRY',
       title: 'Invalid Student ID',
       message: msg,
       scannedCode: cleanedRaw,
@@ -3620,19 +3724,25 @@ export async function recordQrAttendanceTransaction(
         exitMs?: number | null;
       };
 
-  const executeStudentTransaction = async (targetStudentId: string): Promise<TxInnerResult> => {
+  const executeEntryTransaction = async (
+    targetStudentId: string,
+    overrideAttendanceId?: string
+  ): Promise<TxInnerResult> => {
     return runTransaction(db, async (tx) => {
       const stuRef = doc(db, 'students', targetStudentId);
 
       // Speculative 1-RTT parallel read using read-only batch hint (NEVER trusted for auth or write)
       const hintBatch = studentBatchHintMap?.get(targetStudentId);
-      let predictedAttId: string | null = null;
+      let predictedAttId: string | null = overrideAttendanceId || null;
       let stuSnap;
       let preAttSnap = null;
 
-      if (hintBatch) {
+      if (!predictedAttId && hintBatch) {
         const hintResolved = resolveStudentBatch(hintBatch, batches);
         predictedAttId = buildAttendanceDocId(targetStudentId, hintResolved.batchId, istDate);
+      }
+
+      if (predictedAttId) {
         const [sSnap, aSnap] = await Promise.all([
           tx.get(stuRef),
           tx.get(doc(db, 'attendance', predictedAttId)),
@@ -3659,26 +3769,43 @@ export async function recordQrAttendanceTransaction(
       }
 
       const resolvedBatch = resolveStudentBatch(student.batch, batches);
-      const attendanceId = buildAttendanceDocId(student.studentId, resolvedBatch.batchId, istDate);
+      const attendanceId =
+        overrideAttendanceId ||
+        buildAttendanceDocId(student.studentId, resolvedBatch.batchId, istDate);
       const attRef = doc(db, 'attendance', attendanceId);
       const attSnap =
         preAttSnap && predictedAttId === attendanceId ? preAttSnap : await tx.get(attRef);
       const nowTs = serverTimestamp();
 
+      const safeStaffEmail = (adminEmail || 'staff').trim().slice(0, 200) || 'staff';
+      const safeStudentName =
+        (student.studentName || '').trim().length >= 2
+          ? student.studentName.trim().slice(0, 120)
+          : 'Student';
+      const safeStudentClass =
+        (student.studentClass || '').trim().length >= 2
+          ? student.studentClass.trim().slice(0, 40)
+          : 'Class';
+      const safeCourse =
+        (student.course || '').trim().length >= 2
+          ? student.course.trim().slice(0, 100)
+          : 'Chemistry';
+
       if (!attSnap.exists()) {
+        // ENTRY MODE: Create a new attendance session with serverTimestamp() entryTime and NO exitTime
         tx.set(attRef, {
           attendanceId,
           studentId: student.studentId,
-          studentName: student.studentName.trim().slice(0, 120),
+          studentName: safeStudentName,
           batchId: resolvedBatch.batchId,
           batchTiming: resolvedBatch.batchTiming.slice(0, 80),
-          class: student.studentClass.trim().slice(0, 40),
-          course: student.course.trim().slice(0, 100),
+          class: safeStudentClass,
+          course: safeCourse,
           attendanceDate: istDate,
           entryTime: nowTs,
           attendanceStatus: 'Present',
           source: 'qr',
-          recordedBy: adminEmail,
+          recordedBy: safeStaffEmail,
           createdAt: nowTs,
           updatedAt: nowTs,
         });
@@ -3686,8 +3813,8 @@ export async function recordQrAttendanceTransaction(
         return {
           notFound: false as const,
           outcome: 'MARKED_PRESENT' as const,
-          title: 'Attendance Marked Successfully',
-          message: `Present recorded for ${resolvedBatch.batchTiming}.`,
+          title: 'ENTRY SUCCESSFUL',
+          message: `Entry recorded for ${resolvedBatch.batchTiming} at ${timeLabel}.`,
           student,
           batchTiming: resolvedBatch.batchTiming,
           attendanceId,
@@ -3701,22 +3828,22 @@ export async function recordQrAttendanceTransaction(
       const existingEntryMs = toEpochMs(existing.entryTime);
       const existingExitMs = toEpochMs(existing.exitTime);
 
-      if (existing.attendanceStatus === 'Absent') {
+      if (existing.attendanceStatus === 'Absent' && !existingEntryMs && !existingExitMs) {
         tx.update(attRef, {
           attendanceStatus: 'Present',
           entryTime: nowTs,
-          source: 'manual',
-          lastModifiedBy: adminEmail,
-          correctionReason: 'Student checked in via automatic QR scanner',
+          source: 'qr',
+          lastModifiedBy: safeStaffEmail,
+          correctionReason: 'Student checked in via ENTRY mode QR scanner',
           updatedAt: nowTs,
         });
         return {
           notFound: false as const,
           outcome: 'MARKED_PRESENT' as const,
-          title: 'Attendance Marked Successfully',
-          message: `Updated to Present for ${resolvedBatch.batchTiming}.`,
+          title: 'ENTRY SUCCESSFUL',
+          message: `Entry recorded for ${existing.batchTiming || resolvedBatch.batchTiming} at ${timeLabel}.`,
           student,
-          batchTiming: resolvedBatch.batchTiming,
+          batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
           attendanceId,
           entryTimeLabel: timeLabel,
           entryMs: serverIst.epochMs,
@@ -3724,75 +3851,55 @@ export async function recordQrAttendanceTransaction(
         };
       }
 
-      // Already marked Present for today in this batch
-      if (enableExitTracking && !existingExitMs) {
-        const elapsedMs = existingEntryMs ? serverIst.epochMs - existingEntryMs : 65_000;
-        if (elapsedMs >= 60_000) {
-          tx.update(attRef, {
-            exitTime: nowTs,
-            source: 'qr',
-            lastModifiedBy: adminEmail,
-            updatedAt: nowTs,
-          });
-          return {
-            notFound: false as const,
-            outcome: 'EXIT_RECORDED' as const,
-            title: 'Exit Time Recorded',
-            message: `Exit logged at ${timeLabel}.`,
-            student,
-            batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
-            attendanceId,
-            entryTimeLabel: existingEntryMs ? formatIstTime(existingEntryMs) : '—',
-            exitTimeLabel: timeLabel,
-            entryMs: existingEntryMs,
-            exitMs: serverIst.epochMs,
-          };
-        }
+      // STRICT ENTRY MODE: Never record exitTime and never overwrite existing entryTime
+      if (existingExitMs) {
         return {
           notFound: false as const,
-          outcome: 'ALREADY_PRESENT' as const,
-          title: 'Already Marked Present',
-          message: `Entry recorded at ${existingEntryMs ? formatIstTime(existingEntryMs) : 'today'}. Wait 1 minute to scan exit.`,
+          outcome: 'ALREADY_EXITED' as const,
+          title: 'DUPLICATE ENTRY PREVENTED',
+          message: `Entry (${existingEntryMs ? formatIstTime(existingEntryMs) : '—'}) & Exit (${formatIstTime(existingExitMs)}) already recorded for today.`,
           student,
           batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
           attendanceId,
           entryTimeLabel: existingEntryMs ? formatIstTime(existingEntryMs) : '—',
+          exitTimeLabel: formatIstTime(existingExitMs),
           entryMs: existingEntryMs,
-          exitMs: null as number | null,
+          exitMs: existingExitMs,
         };
       }
 
       return {
         notFound: false as const,
         outcome: 'ALREADY_PRESENT' as const,
-        title: 'Already Marked Present',
-        message: existingExitMs
-          ? `Entry (${existingEntryMs ? formatIstTime(existingEntryMs) : '—'}) & Exit (${formatIstTime(existingExitMs)}) already recorded today.`
-          : `Already marked Present today at ${existingEntryMs ? formatIstTime(existingEntryMs) : 'earlier'}.`,
+        title: 'DUPLICATE ENTRY PREVENTED',
+        message: `Entry already recorded today at ${existingEntryMs ? formatIstTime(existingEntryMs) : 'earlier'}. Switch to EXIT MODE to record exit.`,
         student,
         batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
         attendanceId,
         entryTimeLabel: existingEntryMs ? formatIstTime(existingEntryMs) : '—',
-        exitTimeLabel: existingExitMs ? formatIstTime(existingExitMs) : undefined,
         entryMs: existingEntryMs,
-        exitMs: existingExitMs,
+        exitMs: null as number | null,
       };
     });
   };
 
   try {
-    let txResult = await executeStudentTransaction(extractedId);
+    // Check for an existing open/completed session today under a different batchId if the student's batch was edited mid-day
+    let targetStudentId = extractedId;
+    let txResult: TxInnerResult | null = null;
 
-    // Rare fallback: only inspect /applications/{extractedId} if no student doc matched directly
-    if (txResult.notFound) {
-      const appSnap = await getDoc(doc(db, 'applications', extractedId));
+    // Quick lookup if student exists directly
+    const directStudentSnap = await getDoc(doc(db, 'students', targetStudentId));
+    if (!directStudentSnap.exists()) {
+      const appSnap = await getDoc(doc(db, 'applications', targetStudentId));
       if (appSnap.exists()) {
         const appData = { id: appSnap.id, ...appSnap.data() } as AdmissionApplication;
         if (appData.status === 'pending') {
           const msg = 'Admission application is still pending approval.';
-          writeScanAudit('PENDING', msg, appData.applicationNumber, appData.studentName);
+          writeScanAudit('PENDING', `[ENTRY] ${msg}`, appData.applicationNumber, appData.studentName);
           return {
             outcome: 'REJECTED_PENDING',
+            scanMode: 'ENTRY',
             title: 'Admission Pending',
             message: msg,
             scannedCode: cleanedRaw,
@@ -3804,9 +3911,10 @@ export async function recordQrAttendanceTransaction(
         }
         if (appData.status === 'rejected') {
           const msg = 'Admission application was rejected.';
-          writeScanAudit('INVALID', msg, appData.applicationNumber, appData.studentName);
+          writeScanAudit('INVALID', `[ENTRY] ${msg}`, appData.applicationNumber, appData.studentName);
           return {
             outcome: 'REJECTED_INVALID',
+            scanMode: 'ENTRY',
             title: 'Invalid Student ID',
             message: msg,
             scannedCode: cleanedRaw,
@@ -3817,16 +3925,36 @@ export async function recordQrAttendanceTransaction(
           };
         }
         if (appData.status === 'approved' && appData.studentId) {
-          txResult = await executeStudentTransaction(appData.studentId);
+          targetStudentId = appData.studentId;
         }
       }
     }
 
+    // Check if an existing attendance doc for today exists under another batchId before creating a new session
+    let overrideAttId: string | undefined;
+    if (directStudentSnap.exists()) {
+      const stuData = directStudentSnap.data() as StudentRecord;
+      const resolved = resolveStudentBatch(stuData.batch, batches);
+      const expectedAttId = buildAttendanceDocId(stuData.studentId || targetStudentId, resolved.batchId, istDate);
+      const expectedSnap = await getDoc(doc(db, 'attendance', expectedAttId));
+      if (!expectedSnap.exists()) {
+        const altId = await findExistingTodayAttendanceIdFallback(
+          stuData.studentId || targetStudentId,
+          istDate,
+          expectedAttId
+        );
+        if (altId) overrideAttId = altId;
+      }
+    }
+
+    txResult = await executeEntryTransaction(targetStudentId, overrideAttId);
+
     if (txResult.notFound) {
       const msg = 'No approved student record matches this QR code.';
-      writeScanAudit('INVALID', msg, extractedId, 'Unknown');
+      writeScanAudit('INVALID', `[ENTRY] ${msg}`, extractedId, 'Unknown');
       return {
         outcome: 'REJECTED_INVALID',
+        scanMode: 'ENTRY',
         title: 'Invalid Student ID',
         message: msg,
         scannedCode: cleanedRaw,
@@ -3836,11 +3964,11 @@ export async function recordQrAttendanceTransaction(
       };
     }
 
-    // Non-blocking audit log & student public attendance ledger sync (0ms impact on scanner UI)
-    if (txResult.outcome === 'MARKED_PRESENT' || txResult.outcome === 'EXIT_RECORDED') {
+    // Non-blocking audit log & student public attendance ledger sync
+    if (txResult.outcome === 'MARKED_PRESENT') {
       writeScanAudit(
         'VALID',
-        `${txResult.title} (${istDate})`,
+        `ENTRY SUCCESSFUL (${istDate})`,
         txResult.student.studentId,
         txResult.student.studentName
       );
@@ -3849,21 +3977,21 @@ export async function recordQrAttendanceTransaction(
         entry: {
           status: 'Present',
           entryTimeMs: txResult.entryMs ?? serverIst.epochMs,
-          exitTimeMs: txResult.exitMs ?? null,
+          exitTimeMs: null,
           batchTiming: txResult.batchTiming || txResult.student.batch,
         },
       });
-    } else if (txResult.outcome === 'ALREADY_PRESENT') {
+    } else if (txResult.outcome === 'ALREADY_PRESENT' || txResult.outcome === 'ALREADY_EXITED') {
       writeScanAudit(
         'VALID',
-        `Already Marked Present (${istDate})`,
+        `Duplicate Entry Prevented (${istDate})`,
         txResult.student.studentId,
         txResult.student.studentName
       );
     } else {
       writeScanAudit(
         'INVALID',
-        txResult.message,
+        `[ENTRY] ${txResult.message}`,
         txResult.student.studentId || extractedId,
         txResult.student.studentName || 'Unknown'
       );
@@ -3871,6 +3999,7 @@ export async function recordQrAttendanceTransaction(
 
     return {
       outcome: txResult.outcome,
+      scanMode: 'ENTRY',
       title: txResult.title,
       message: txResult.message,
       scannedCode: cleanedRaw,
@@ -3881,6 +4010,313 @@ export async function recordQrAttendanceTransaction(
       attendanceId: txResult.attendanceId,
       entryTimeLabel: txResult.entryTimeLabel,
       exitTimeLabel: txResult.exitTimeLabel,
+      latencyMs: elapsed(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `attendance/${extractedId}`);
+  }
+}
+
+/**
+ * Dedicated Atomic Student EXIT Transaction (Strict EXIT MODE):
+ * 1. Resolves the student (supports ZOC: prefix and approved application fallback)
+ * 2. Finds today's active attendance session in Asia/Kolkata timezone
+ * 3. Verifies entryTime exists — NEVER creates a new entry record
+ *    - If missing -> returns "NO ACTIVE ENTRY FOUND. PLEASE RECORD ENTRY FIRST."
+ * 4. Verifies exitTime does not already exist — prevents duplicate exits
+ *    - If already set -> returns "EXIT ALREADY RECORDED."
+ * 5. Atomically commits exitTime: serverTimestamp() & updatedAt: serverTimestamp(), preserving entryTime
+ * 6. Returns EXIT SUCCESSFUL ONLY after Firestore confirms commit
+ */
+export async function recordStudentExitTransaction(
+  rawStudentCode: string,
+  batches: BatchItem[],
+  adminEmail: string,
+  studentBatchHintMap?: Map<string, string>
+): Promise<QrAttendanceResult> {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const elapsed = () =>
+    Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+
+  const { cleanedRaw, extractedId, isIdSafe } = normalizeQrStudentCode(rawStudentCode);
+
+  const serverIst = getSyncedServerIstNow();
+  const istDate = serverIst.date;
+  const timeLabel = `${serverIst.time} IST`;
+
+  const writeExitAudit = (
+    statusResult: ScanStatusResult,
+    reason: string,
+    studentId = '',
+    studentName = 'Unknown'
+  ) => {
+    const scanId = `SCAN_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
+    void setDoc(doc(db, 'scanHistory', scanId), {
+      scannedCode: cleanedRaw || 'EMPTY',
+      studentId: studentId.slice(0, 64),
+      studentName: studentName.slice(0, 120),
+      statusResult,
+      reason: reason.slice(0, 240),
+      scannedBy: adminEmail,
+      scannedAt: serverTimestamp(),
+    }).catch(() => {});
+  };
+
+  if (!isIdSafe) {
+    const msg = 'Not a valid institute Student ID QR code.';
+    writeExitAudit('INVALID', `[EXIT] ${msg}`);
+    return {
+      outcome: 'REJECTED_INVALID',
+      scanMode: 'EXIT',
+      title: 'Invalid Student ID',
+      message: msg,
+      scannedCode: cleanedRaw,
+      attendanceDate: istDate,
+      timeLabel,
+      latencyMs: elapsed(),
+    };
+  }
+
+  const executeExitTx = async (targetStudentId: string, overrideAttendanceId?: string) => {
+    return runTransaction(db, async (tx) => {
+      const stuRef = doc(db, 'students', targetStudentId);
+      const hintBatch = studentBatchHintMap?.get(targetStudentId);
+      let predictedAttId: string | null = overrideAttendanceId || null;
+      let stuSnap;
+      let preAttSnap = null;
+
+      if (!predictedAttId && hintBatch) {
+        const hintResolved = resolveStudentBatch(hintBatch, batches);
+        predictedAttId = buildAttendanceDocId(targetStudentId, hintResolved.batchId, istDate);
+      }
+
+      if (predictedAttId) {
+        const [sSnap, aSnap] = await Promise.all([
+          tx.get(stuRef),
+          tx.get(doc(db, 'attendance', predictedAttId)),
+        ]);
+        stuSnap = sSnap;
+        preAttSnap = aSnap;
+      } else {
+        stuSnap = await tx.get(stuRef);
+      }
+
+      if (!stuSnap.exists()) {
+        return { notFound: true as const };
+      }
+
+      const student = { id: stuSnap.id, ...stuSnap.data() } as StudentRecord;
+      if (student.status !== 'active') {
+        return {
+          notFound: false as const,
+          outcome: 'REJECTED_SUSPENDED' as const,
+          title: 'Student Suspended',
+          message: 'Student ID is suspended. Attendance cannot be recorded.',
+          student,
+        };
+      }
+
+      const resolvedBatch = resolveStudentBatch(student.batch, batches);
+      const attendanceId =
+        overrideAttendanceId ||
+        buildAttendanceDocId(student.studentId, resolvedBatch.batchId, istDate);
+      const attRef = doc(db, 'attendance', attendanceId);
+      const attSnap =
+        preAttSnap && predictedAttId === attendanceId ? preAttSnap : await tx.get(attRef);
+
+      if (!attSnap.exists()) {
+        return {
+          notFound: false as const,
+          missingDoc: true as const,
+          outcome: 'NO_ACTIVE_ENTRY' as const,
+          title: 'NO ACTIVE ENTRY FOUND',
+          message: 'NO ACTIVE ENTRY FOUND. PLEASE RECORD ENTRY FIRST.',
+          student,
+          batchTiming: resolvedBatch.batchTiming,
+          attendanceId,
+        };
+      }
+
+      const existing = attSnap.data() as AttendanceRecord;
+      const existingEntryMs = toEpochMs(existing.entryTime);
+      const existingExitMs = toEpochMs(existing.exitTime);
+
+      if (existing.attendanceStatus !== 'Present' || !existingEntryMs) {
+        return {
+          notFound: false as const,
+          missingDoc: false as const,
+          outcome: 'NO_ACTIVE_ENTRY' as const,
+          title: 'NO ACTIVE ENTRY FOUND',
+          message: 'NO ACTIVE ENTRY FOUND. PLEASE RECORD ENTRY FIRST.',
+          student,
+          batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
+          attendanceId,
+        };
+      }
+
+      if (existingExitMs) {
+        return {
+          notFound: false as const,
+          missingDoc: false as const,
+          outcome: 'ALREADY_EXITED' as const,
+          title: 'EXIT ALREADY RECORDED',
+          message: 'EXIT ALREADY RECORDED.',
+          student,
+          batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
+          attendanceId,
+          entryTimeLabel: formatIstTime(existingEntryMs),
+          exitTimeLabel: formatIstTime(existingExitMs),
+          entryMs: existingEntryMs,
+          exitMs: existingExitMs,
+        };
+      }
+
+      const nowTs = serverTimestamp();
+      const safeStaffEmail = (adminEmail || 'staff').trim().slice(0, 200) || 'staff';
+      tx.update(attRef, {
+        exitTime: nowTs,
+        source: 'qr',
+        lastModifiedBy: safeStaffEmail,
+        updatedAt: nowTs,
+      });
+
+      return {
+        notFound: false as const,
+        missingDoc: false as const,
+        outcome: 'EXIT_RECORDED' as const,
+        title: 'EXIT SUCCESSFUL',
+        message: `Exit recorded at ${timeLabel}.`,
+        student,
+        batchTiming: existing.batchTiming || resolvedBatch.batchTiming,
+        attendanceId,
+        entryTimeLabel: formatIstTime(existingEntryMs),
+        exitTimeLabel: timeLabel,
+        entryMs: existingEntryMs,
+        exitMs: serverIst.epochMs,
+      };
+    });
+  };
+
+  try {
+    let targetStudentId = extractedId;
+    let txOutcome = await executeExitTx(targetStudentId);
+
+    // Fallback: if QR holds an application reference, resolve approved studentId
+    if (txOutcome.notFound) {
+      const appSnap = await getDoc(doc(db, 'applications', targetStudentId));
+      if (appSnap.exists()) {
+        const appData = { id: appSnap.id, ...appSnap.data() } as AdmissionApplication;
+        if (appData.status === 'pending') {
+          const msg = 'Admission application is still pending approval.';
+          writeExitAudit('PENDING', `[EXIT] ${msg}`, appData.applicationNumber, appData.studentName);
+          return {
+            outcome: 'REJECTED_PENDING',
+            scanMode: 'EXIT',
+            title: 'Admission Pending',
+            message: msg,
+            scannedCode: cleanedRaw,
+            attendanceDate: istDate,
+            timeLabel,
+            application: appData,
+            latencyMs: elapsed(),
+          };
+        }
+        if (appData.status === 'approved' && appData.studentId) {
+          targetStudentId = appData.studentId;
+          txOutcome = await executeExitTx(targetStudentId);
+        }
+      }
+    }
+
+    if (txOutcome.notFound) {
+      const msg = 'No approved student record matches this QR code.';
+      writeExitAudit('INVALID', `[EXIT] ${msg}`, extractedId, 'Unknown');
+      return {
+        outcome: 'REJECTED_INVALID',
+        scanMode: 'EXIT',
+        title: 'Student Not Found',
+        message: msg,
+        scannedCode: cleanedRaw,
+        attendanceDate: istDate,
+        timeLabel,
+        latencyMs: elapsed(),
+      };
+    }
+
+    // Fallback: if student's batch changed mid-day after entry, locate today's open attendance session
+    if (
+      txOutcome.outcome === 'NO_ACTIVE_ENTRY' &&
+      'missingDoc' in txOutcome &&
+      txOutcome.missingDoc &&
+      txOutcome.student &&
+      txOutcome.attendanceId
+    ) {
+      const altId = await findExistingTodayAttendanceIdFallback(
+        txOutcome.student.studentId,
+        istDate,
+        txOutcome.attendanceId
+      );
+      if (altId) {
+        const retryOutcome = await executeExitTx(txOutcome.student.studentId, altId);
+        if (!retryOutcome.notFound) {
+          txOutcome = retryOutcome;
+        }
+      }
+    }
+
+    if (txOutcome.outcome === 'EXIT_RECORDED' && txOutcome.student) {
+      writeExitAudit(
+        'VALID',
+        `EXIT SUCCESSFUL (${istDate})`,
+        txOutcome.student.studentId,
+        txOutcome.student.studentName
+      );
+
+      void syncStudentPublicAttendanceYear(txOutcome.student, batches, serverIst.year, {
+        date: istDate,
+        entry: {
+          status: 'Present',
+          entryTimeMs: txOutcome.entryMs ?? serverIst.epochMs,
+          exitTimeMs: txOutcome.exitMs ?? serverIst.epochMs,
+          batchTiming: txOutcome.batchTiming || txOutcome.student.batch,
+        },
+      });
+    } else if (txOutcome.outcome === 'ALREADY_EXITED' && txOutcome.student) {
+      writeExitAudit(
+        'VALID',
+        `EXIT ALREADY RECORDED (${istDate})`,
+        txOutcome.student.studentId,
+        txOutcome.student.studentName
+      );
+    } else if (txOutcome.outcome === 'NO_ACTIVE_ENTRY' && txOutcome.student) {
+      writeExitAudit(
+        'INVALID',
+        `NO ACTIVE ENTRY FOUND (${istDate})`,
+        txOutcome.student.studentId,
+        txOutcome.student.studentName
+      );
+    } else {
+      writeExitAudit(
+        'INVALID',
+        `[EXIT] ${txOutcome.message}`,
+        txOutcome.student?.studentId || extractedId,
+        txOutcome.student?.studentName || 'Unknown'
+      );
+    }
+
+    return {
+      outcome: txOutcome.outcome,
+      scanMode: 'EXIT',
+      title: txOutcome.title,
+      message: txOutcome.message,
+      scannedCode: cleanedRaw,
+      attendanceDate: istDate,
+      timeLabel,
+      student: txOutcome.student,
+      batchTiming: txOutcome.batchTiming,
+      attendanceId: txOutcome.attendanceId,
+      entryTimeLabel: txOutcome.entryTimeLabel,
+      exitTimeLabel: txOutcome.exitTimeLabel,
       latencyMs: elapsed(),
     };
   } catch (error) {

@@ -496,7 +496,90 @@ export type AdminTab =
   | 'gallery'
   | 'notices'
   | 'storage'
+  | 'systemHealth'
   | 'settings';
+
+export type HealthComponentStatus = 'healthy' | 'degraded' | 'error' | 'idle' | 'active';
+
+export interface SystemHealthErrorEntry {
+  id: string;
+  timestampIso: string;
+  component: string;
+  code: string;
+  message: string;
+  statusCode?: number;
+}
+
+export interface SystemHealthLastAttendance {
+  type: 'ENTRY' | 'EXIT';
+  studentId: string;
+  studentName: string;
+  batchTiming: string;
+  attendanceDate: string;
+  timestampIso: string;
+  recordedBy: string;
+}
+
+export interface SystemHealthSnapshot {
+  ok: boolean;
+  checkedAtIso: string;
+  serverUptimeSeconds: number;
+  projectId: string;
+  databaseId: string;
+  firebaseConnection: {
+    status: HealthComponentStatus;
+    configured: boolean;
+    message: string;
+  };
+  firestoreStatus: {
+    status: HealthComponentStatus;
+    reachable: boolean;
+    latencyMs: number | null;
+    message: string;
+  };
+  studentSearchApi: {
+    status: HealthComponentStatus;
+    totalRequests: number;
+    successCount: number;
+    errorCount: number;
+    rateLimitedCount: number;
+    lastSuccessAt: string | null;
+    lastErrorAt: string | null;
+    lastErrorMessage: string;
+  };
+  qrScanner: {
+    status: HealthComponentStatus;
+    lastActiveAt: string | null;
+    lastCameraFacing: string;
+    lastErrorMessage: string;
+  };
+  entryApi: {
+    status: HealthComponentStatus;
+    totalCount: number;
+    successCount: number;
+    errorCount: number;
+    lastSuccessAt: string | null;
+    lastErrorAt: string | null;
+    lastErrorMessage: string;
+  };
+  exitApi: {
+    status: HealthComponentStatus;
+    totalCount: number;
+    successCount: number;
+    errorCount: number;
+    lastSuccessAt: string | null;
+    lastErrorAt: string | null;
+    lastErrorMessage: string;
+  };
+  rateLimiter: {
+    mode: string;
+    windowSeconds: number;
+    maxSearchPerWindow: number;
+    activeBuckets: number;
+  };
+  lastSuccessfulAttendance: SystemHealthLastAttendance | null;
+  recentErrors: SystemHealthErrorEntry[];
+}
 
 export type StorageCategory =
   | 'Student Photos'

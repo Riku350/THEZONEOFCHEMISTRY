@@ -40,7 +40,7 @@ export const DEFAULT_SETTINGS: InstituteSettings = {
   email: 'admissions@thezoneofchemistry.in',
   address: 'Science Academic Complex, Main Coaching Road, Station Chowk, Bihar - 800001',
   signatureText: 'Sonu Sir #Baba',
-  attendanceExitTracking: false,
+  attendanceExitTracking: true,
   bannerSliderIntervalSec: 5,
   bannerAutoSlide: true,
   teacherPhotoUrl: '',

@@ -1,5 +1,5 @@
-// Shared, fail-closed client helpers for server-side rate-limiting, OTP verification,
-// and resilient attendance search (Express backend primary + rules-protected Firestore SDK fail-safe)
+// Shared client helpers for Admission Tracking Search, Attendance Search,
+// Staff ID Card Authorization, and Admin System Health telemetry.
 
 import { doc, getDoc } from 'firebase/firestore';
 import { getClientIstNow } from './attendanceUtils';
@@ -23,12 +23,8 @@ import type {
   StudentRecord,
   StudentStatus,
   StudentTrackingProfile,
+  SystemHealthSnapshot,
 } from '../types';
-
-export type RateLimitResult =
-  | { ok: true; remaining: number }
-  | { ok: false; reason: 'rate_limited'; retryAfterSeconds: number; message: string }
-  | { ok: false; reason: 'invalid_request' | 'service_unavailable'; status?: number; message: string };
 
 
 
@@ -110,63 +106,6 @@ async function fetchJsonWithTimeout(
 
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-/**
- * Checks the authoritative server-side sliding-window rate limiter.
- * Strictly FAIL-CLOSED: if the rate-limit service is unreachable or returns a non-JSON
- * or 5xx error (after one brief transient retry), returns service_unavailable so no
- * student records are ever queried or exposed without rate-limit verification.
- */
-export async function checkSearchRateLimit(
-  mode: 'id' | 'mobile',
-  scope: 'attendance' | 'admission'
-): Promise<RateLimitResult> {
-  const fallbackKey = `${scope}_${mode}`;
-  const localRl = checkFallbackRateLimit(fallbackKey, 30);
-  if (!localRl.allowed) {
-    return {
-      ok: false,
-      reason: 'rate_limited',
-      retryAfterSeconds: localRl.retryAfterSeconds,
-      message: `Too many search attempts. Please wait ${localRl.retryAfterSeconds} seconds before trying again.`,
-    };
-  }
-
-  try {
-    const { response, json, isJson } = await fetchJsonWithTimeout(
-      '/api/tracking/rate-limit',
-      {
-        method: 'POST',
-        body: JSON.stringify({ mode, scope }),
-      },
-      4000
-    );
-
-    if (response.status === 429 && isJson && json) {
-      const waitSec = Math.max(1, Number(json.retryAfterSeconds) || 30);
-      return {
-        ok: false,
-        reason: 'rate_limited',
-        retryAfterSeconds: waitSec,
-        message:
-          typeof json.error === 'string' && json.error
-            ? json.error
-            : `Too many search attempts. Please wait ${waitSec} seconds before retrying.`,
-      };
-    }
-
-    if (response.ok && isJson && json && json.allowed === true) {
-      return {
-        ok: true,
-        remaining: typeof json.remaining === 'number' ? json.remaining : 10,
-      };
-    }
-  } catch {
-    // Fail-open gracefully using local fallback rate limit
-  }
-
-  return { ok: true, remaining: 10 };
 }
 
 
@@ -680,6 +619,8 @@ export interface PublicTrackingRecordDto {
   studentClass: string;
   course: string;
   batch: string;
+  batchName?: string;
+  batchTiming?: string;
   academicSession: string;
   status: ApplicationStatus;
   admissionStage: AdmissionStage;
@@ -719,9 +660,7 @@ export type AdmissionTrackingSearchResult =
         | 'STUDENT_ID_NOT_APPLICATION_REF'
         | 'APPLICATION_NOT_FOUND'
         | 'MOBILE_MISMATCH'
-        | 'RATE_LIMITED'
         | 'SERVICE_UNAVAILABLE';
-      retryAfterSeconds?: number;
       message: string;
     };
 
@@ -745,6 +684,8 @@ function sanitizeTrackingProfileClient(
     studentClass: (profile.studentClass || '—').trim(),
     course: (profile.course || 'Chemistry').trim(),
     batch: (profile.batch || 'Regular Batch').trim(),
+    batchName: (profile.batch || 'Regular Batch').trim(),
+    batchTiming: (profile.batch || 'Regular Batch').trim(),
     academicSession: (profile.academicSession || '2026–2027').trim(),
     status,
     admissionStage:
@@ -816,16 +757,6 @@ async function fallbackDirectFirestoreAdmissionSearch(params: {
     normalizedLegacyMobile = legCheck.mobile10;
   }
 
-  const rl = checkFallbackRateLimit('admission_search', 25);
-  if (!rl.allowed) {
-    return {
-      ok: false,
-      code: 'RATE_LIMITED',
-      retryAfterSeconds: rl.retryAfterSeconds,
-      message: `Too many search attempts. Please wait ${rl.retryAfterSeconds} seconds before trying again.`,
-    };
-  }
-
   try {
     const resolvedMap = new Map<string, PublicTrackingRecordDto>();
 
@@ -845,14 +776,38 @@ async function fallbackDirectFirestoreAdmissionSearch(params: {
         }
       }
 
-      if (resolvedMap.size === 0) {
-        const attMatches = await lookupActiveStudentsForAttendanceByMobile(normalizedMobile);
-        for (const m of attMatches) {
-          const prof = await fetchTrackingProfileByApplicationNumber(m.studentId, normalizedMobile);
-          if (prof) {
-            const dto = sanitizeTrackingProfileClient(prof, masked);
-            resolvedMap.set(dto.studentId || m.studentId, dto);
-          }
+      const attMatches = await lookupActiveStudentsForAttendanceByMobile(normalizedMobile);
+      for (const m of attMatches) {
+        const alreadyFound = Array.from(resolvedMap.values()).some(
+          (r) => r.studentId.toUpperCase() === m.studentId.toUpperCase()
+        );
+        if (alreadyFound) continue;
+        const prof = await fetchTrackingProfileByApplicationNumber(m.studentId, normalizedMobile);
+        if (prof) {
+          const dto = sanitizeTrackingProfileClient(prof, masked);
+          resolvedMap.set(dto.applicationNumber || dto.studentId || m.studentId, dto);
+        } else {
+          resolvedMap.set(m.studentId, {
+            applicationNumber: m.studentId,
+            studentId: m.studentId,
+            studentName: m.studentName,
+            fatherName: m.fatherName,
+            studentClass: m.studentClass,
+            course: m.course,
+            batch: m.batch,
+            batchName: m.batch,
+            batchTiming: m.batch,
+            academicSession: '2026–2027',
+            status: 'approved',
+            admissionStage: 'Student ID Generated',
+            studentStatus: 'active',
+            maskedMobile: m.maskedMobile || masked,
+            photoUrl: m.photoUrl || '',
+            photoDataUrl: m.photoDataUrl || '',
+            remarks: '',
+            submittedAt: null,
+            updatedAt: null,
+          });
         }
       }
 
@@ -944,6 +899,18 @@ export async function searchAdmissionTrackingApi(params: {
   legacyMobile?: string;
 }): Promise<AdmissionTrackingSearchResult> {
   const maxAttempts = 2;
+  let optionalAuthHeader: Record<string, string> = {};
+  try {
+    const currentUser = auth.currentUser;
+    if (currentUser && currentUser.emailVerified) {
+      const token = await currentUser.getIdToken();
+      if (token) {
+        optionalAuthHeader = { Authorization: `Bearer ${token}` };
+      }
+    }
+  } catch {
+    // Public search works without authentication
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -951,6 +918,7 @@ export async function searchAdmissionTrackingApi(params: {
         '/api/tracking/search',
         {
           method: 'POST',
+          headers: optionalAuthHeader,
           body: JSON.stringify(params),
         },
         10000
@@ -1000,19 +968,6 @@ export async function searchAdmissionTrackingApi(params: {
           ok: false,
           code,
           message: typeof json.error === 'string' && json.error ? json.error : 'Invalid search input.',
-        };
-      }
-
-      if (response.status === 429 && isJson && json) {
-        const waitSec = Math.max(1, Number(json.retryAfterSeconds) || 30);
-        return {
-          ok: false,
-          code: 'RATE_LIMITED',
-          retryAfterSeconds: waitSec,
-          message:
-            typeof json.error === 'string' && json.error
-              ? json.error
-              : `Too many search attempts. Please wait ${waitSec} seconds before retrying.`,
         };
       }
 
@@ -1221,6 +1176,75 @@ export async function authorizeStaffIdCardAccess(
         message: 'Permission denied. Student ID Cards are accessible only to authorized Admins and Teachers.',
       };
     }
+  }
+}
+
+export async function reportAdminTelemetryEvent(payload: {
+  type:
+    | 'scanner_ready'
+    | 'scanner_error'
+    | 'entry_success'
+    | 'entry_error'
+    | 'exit_success'
+    | 'exit_error';
+  facingMode?: string;
+  studentId?: string;
+  studentName?: string;
+  batchTiming?: string;
+  attendanceDate?: string;
+  message?: string;
+}): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) return;
+  try {
+    const idToken = await currentUser.getIdToken();
+    if (!idToken) return;
+    await fetchJsonWithTimeout(
+      '/api/admin/telemetry/event',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify(payload),
+      },
+      4000
+    );
+  } catch {
+    // Non-blocking operational telemetry
+  }
+}
+
+export async function fetchAdminSystemHealth(): Promise<
+  { ok: true; data: SystemHealthSnapshot } | { ok: false; error: string }
+> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    return { ok: false, error: 'Verified Admin login is required to view System Health.' };
+  }
+  try {
+    const idToken = await currentUser.getIdToken();
+    const { response, json, isJson } = await fetchJsonWithTimeout(
+      '/api/admin/system-health',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({}),
+      },
+      10000
+    );
+    if (response.ok && isJson && json && json.ok === true) {
+      return { ok: true, data: json as unknown as SystemHealthSnapshot };
+    }
+    return {
+      ok: false,
+      error:
+        (isJson && typeof json?.error === 'string' && json.error) ||
+        `Health endpoint returned HTTP ${response.status}.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach System Health API.',
+    };
   }
 }
 

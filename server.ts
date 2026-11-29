@@ -36,14 +36,112 @@ const IS_PRODUCTION =
 const ATTENDANCE_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 
 // ---------------------------------------------------------------------------
-// Sliding-Window Rate Limiting (In-Memory, TTL-bounded)
+// Sliding-Window Guard for Attendance Report Endpoints (In-Memory, TTL-bounded)
+// Student Admission Tracking (/api/tracking/search) has NO rate-limit or OTP dependency.
 // ---------------------------------------------------------------------------
 const SEARCH_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
-const SEARCH_MAX_ATTEMPTS = 12;
 const ATTENDANCE_SEARCH_MAX_ATTEMPTS = 30;
 const ATTENDANCE_REPORT_MAX_ATTEMPTS = 60;
 
 const searchBuckets = new Map<string, number[]>();
+
+// ---------------------------------------------------------------------------
+// Admin System Health & Sanitized Operational Error Telemetry (No Secrets/PII)
+// ---------------------------------------------------------------------------
+const SERVER_BOOT_TIME_MS = Date.now();
+const MAX_RECENT_ERRORS = 30;
+
+interface HealthErrorLogEntry {
+  id: string;
+  timestampIso: string;
+  component: string;
+  code: string;
+  message: string;
+  statusCode?: number;
+}
+
+interface HealthLastAttendanceInfo {
+  type: 'ENTRY' | 'EXIT';
+  studentId: string;
+  studentName: string;
+  batchTiming: string;
+  attendanceDate: string;
+  timestampIso: string;
+  recordedBy: string;
+}
+
+const systemHealthState = {
+  studentSearchApi: {
+    totalRequests: 0,
+    successCount: 0,
+    errorCount: 0,
+    rateLimitedCount: 0,
+    lastSuccessAt: null as string | null,
+    lastErrorAt: null as string | null,
+    lastErrorMessage: '',
+  },
+  qrScanner: {
+    status: 'idle' as 'active' | 'idle' | 'error',
+    lastActiveAt: null as string | null,
+    lastCameraFacing: 'environment',
+    lastErrorMessage: '',
+  },
+  entryApi: {
+    totalCount: 0,
+    successCount: 0,
+    errorCount: 0,
+    lastSuccessAt: null as string | null,
+    lastErrorAt: null as string | null,
+    lastErrorMessage: '',
+  },
+  exitApi: {
+    totalCount: 0,
+    successCount: 0,
+    errorCount: 0,
+    lastSuccessAt: null as string | null,
+    lastErrorAt: null as string | null,
+    lastErrorMessage: '',
+  },
+  lastSuccessfulAttendance: null as HealthLastAttendanceInfo | null,
+  recentErrors: [] as HealthErrorLogEntry[],
+};
+
+function sanitizeTelemetryMessage(raw: unknown): string {
+  const str = typeof raw === 'string' ? raw : raw instanceof Error ? raw.message : String(raw ?? '');
+  return str
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/key=[A-Za-z0-9_\-]+/gi, 'key=[REDACTED]')
+    .replace(/\b(?:\+?91[\s-]?)?[6-9][0-9]{9}\b/g, '[MOBILE_REDACTED]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL_REDACTED]')
+    .slice(0, 260);
+}
+
+function recordSystemHealthError(
+  component: string,
+  code: string,
+  rawMessage: unknown,
+  statusCode?: number
+): void {
+  const entry: HealthErrorLogEntry = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    timestampIso: new Date().toISOString(),
+    component: component.slice(0, 60),
+    code: code.slice(0, 60),
+    message: sanitizeTelemetryMessage(rawMessage) || 'Unknown error',
+    statusCode,
+  };
+  systemHealthState.recentErrors.unshift(entry);
+  if (systemHealthState.recentErrors.length > MAX_RECENT_ERRORS) {
+    systemHealthState.recentErrors.length = MAX_RECENT_ERRORS;
+  }
+}
+
+interface CachedBatchSummary {
+  id: string;
+  name: string;
+  timing: string;
+}
+let publicBatchesCache: { fetchedAt: number; items: CachedBatchSummary[] } | null = null;
 
 // ---------------------------------------------------------------------------
 // Public Firebase Web Config (Read from firebase-applet-config.json;
@@ -138,6 +236,10 @@ function getCurrentIstInfo() {
   };
 }
 
+function stripInvisibleChars(str: string): string {
+  return str.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '');
+}
+
 function normalizeIndianMobileServer(
   raw: unknown
 ): { ok: true; mobile10: string } | { ok: false; error: string } {
@@ -147,32 +249,54 @@ function normalizeIndianMobileServer(
       error: 'Invalid Mobile Number. Please enter a valid 10-digit Indian mobile number.',
     };
   }
-  const str = String(raw).trim();
+  const str = stripInvisibleChars(String(raw)).trim();
   if (!str) {
     return {
       ok: false,
       error: 'Invalid Mobile Number. Please enter a valid 10-digit Indian mobile number.',
     };
   }
-  // Remove spaces, hyphens, parentheses, dots
+  // Remove spaces, non-breaking spaces, hyphens, parentheses, dots
   let compact = str.replace(/[\s\-().]+/g, '');
-  if (compact.startsWith('+91')) {
-    compact = compact.slice(3);
-  } else if (compact.startsWith('0091')) {
-    compact = compact.slice(4);
-  } else if (compact.startsWith('91') && compact.length === 12) {
+  if (compact.startsWith('+')) {
+    compact = compact.slice(1);
+  }
+  if (compact.startsWith('00')) {
     compact = compact.slice(2);
-  } else if (compact.startsWith('0') && compact.length === 11) {
+  }
+  if (compact.startsWith('091') && compact.length >= 13) {
+    compact = compact.slice(3);
+  } else if (compact.startsWith('91') && (compact.length === 12 || (compact.length === 13 && compact[2] === '0'))) {
+    compact = compact.slice(2);
+  }
+  if (compact.startsWith('0') && compact.length === 11) {
     compact = compact.slice(1);
   }
 
   if (!/^[6-9][0-9]{9}$/.test(compact)) {
     return {
       ok: false,
-      error: 'Invalid Mobile Number. Please enter a valid 10-digit Indian mobile number (e.g., 6299475970).',
+      error: 'Invalid Mobile Number. Please enter a valid 10-digit Indian mobile number (e.g., 6299475970 or +91 6299475970).',
     };
   }
   return { ok: true, mobile10: compact };
+}
+
+function buildIndianMobileQueryVariants(mobile10: string): string[] {
+  const first5 = mobile10.slice(0, 5);
+  const last5 = mobile10.slice(5);
+  return Array.from(
+    new Set([
+      mobile10,
+      `+91${mobile10}`,
+      `+91 ${mobile10}`,
+      `+91-${mobile10}`,
+      `91${mobile10}`,
+      `0${mobile10}`,
+      `${first5} ${last5}`,
+      `+91 ${first5} ${last5}`,
+    ])
+  );
 }
 
 function normalizeStudentIdServer(
@@ -184,7 +308,7 @@ function normalizeStudentIdServer(
       error: 'Invalid Student ID. Please enter your Student ID (e.g., ZOC-2026-123456).',
     };
   }
-  let cleaned = String(raw).trim().toUpperCase();
+  let cleaned = stripInvisibleChars(String(raw)).trim().toUpperCase().replace(/\s+/g, '');
   if (cleaned.startsWith('ZOC:')) {
     cleaned = cleaned.slice(4).trim();
   }
@@ -215,7 +339,7 @@ function normalizeApplicationRefServer(
       error: 'Invalid Application Reference Number. Example: ZOC2026-37460.',
     };
   }
-  let cleaned = String(raw).trim().toUpperCase();
+  let cleaned = stripInvisibleChars(String(raw)).trim().toUpperCase().replace(/\s+/g, '');
   if (cleaned.startsWith('ZOC:')) {
     cleaned = cleaned.slice(4).trim();
   }
@@ -244,6 +368,8 @@ interface SanitizedPublicTrackingRecord {
   studentClass: string;
   course: string;
   batch: string;
+  batchName: string;
+  batchTiming: string;
   academicSession: string;
   status: 'pending' | 'approved' | 'rejected';
   admissionStage:
@@ -301,6 +427,11 @@ function sanitizePublicTrackingRecord(
   const studentStatus: '' | 'active' | 'suspended' =
     rawStuStatus === 'active' || rawStuStatus === 'suspended' ? rawStuStatus : '';
 
+  const batchRaw =
+    typeof raw.batch === 'string' && raw.batch.trim().length > 0
+      ? raw.batch.trim().slice(0, 80)
+      : 'Regular Batch';
+
   return {
     applicationNumber,
     studentId,
@@ -320,10 +451,15 @@ function sanitizePublicTrackingRecord(
       typeof raw.course === 'string' && raw.course.trim().length > 0
         ? raw.course.trim().slice(0, 100)
         : 'Chemistry',
-    batch:
-      typeof raw.batch === 'string' && raw.batch.trim().length > 0
-        ? raw.batch.trim().slice(0, 80)
-        : 'Regular Batch',
+    batch: batchRaw,
+    batchName:
+      typeof raw.batchName === 'string' && raw.batchName.trim().length > 0
+        ? raw.batchName.trim().slice(0, 80)
+        : batchRaw,
+    batchTiming:
+      typeof raw.batchTiming === 'string' && raw.batchTiming.trim().length > 0
+        ? raw.batchTiming.trim().slice(0, 80)
+        : batchRaw,
     academicSession:
       typeof raw.academicSession === 'string' && raw.academicSession.trim().length > 0
         ? raw.academicSession.trim().slice(0, 40)
@@ -343,6 +479,67 @@ function sanitizePublicTrackingRecord(
     remarks: typeof raw.remarks === 'string' ? raw.remarks.trim().slice(0, 500) : '',
     submittedAt: typeof raw.submittedAt === 'string' ? raw.submittedAt : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+  };
+}
+
+async function fetchPublicBatchesCached(): Promise<CachedBatchSummary[]> {
+  if (publicBatchesCache && Date.now() - publicBatchesCache.fetchedAt < 60_000) {
+    return publicBatchesCache.items;
+  }
+  if (!FIREBASE_CONFIG) return [];
+  const dbId = encodeURIComponent(FIREBASE_CONFIG.firestoreDatabaseId || '(default)');
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_CONFIG.projectId
+  )}/databases/${dbId}/documents/batches?pageSize=100&key=${encodeURIComponent(
+    FIREBASE_CONFIG.apiKey
+  )}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return publicBatchesCache?.items || [];
+    const json = (await res.json()) as {
+      documents?: Array<{ name?: string; fields?: Record<string, FirestoreRestValue> }>;
+    };
+    const items: CachedBatchSummary[] = (Array.isArray(json.documents) ? json.documents : [])
+      .map((d) => {
+        const decoded = decodeFirestoreDocument(d);
+        return {
+          id: decoded.id,
+          name: typeof decoded.data.name === 'string' ? decoded.data.name.trim() : '',
+          timing: typeof decoded.data.timing === 'string' ? decoded.data.timing.trim() : '',
+        };
+      })
+      .filter((b) => b.name || b.timing);
+    publicBatchesCache = { fetchedAt: Date.now(), items };
+    return items;
+  } catch {
+    return publicBatchesCache?.items || [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function enrichBatchDetails(
+  record: SanitizedPublicTrackingRecord,
+  batches: CachedBatchSummary[]
+): SanitizedPublicTrackingRecord {
+  const norm = record.batch.trim().toLowerCase();
+  const matched = batches.find(
+    (b) =>
+      b.timing.toLowerCase() === norm ||
+      b.name.toLowerCase() === norm ||
+      b.id.toLowerCase() === norm
+  );
+  if (!matched) return record;
+  return {
+    ...record,
+    batchName: matched.name || record.batchName,
+    batchTiming: matched.timing || record.batchTiming,
   };
 }
 
@@ -437,11 +634,227 @@ async function resolveTrackingProfileServer(params: {
   return null;
 }
 
+/**
+ * Converts an authoritative Firestore `students` document into a strictly sanitized
+ * public tracking DTO. Never exposes private PII (raw mobile, address, parent phones,
+ * fees, payment details) or ID card credentials (securityCode, qrToken).
+ */
+function mapStudentDocToPublicTrackingRecord(
+  docId: string,
+  data: Record<string, unknown>,
+  fallbackMaskedMobile = ''
+): SanitizedPublicTrackingRecord {
+  const sid =
+    typeof data.studentId === 'string' && data.studentId.trim().length > 0
+      ? data.studentId.trim().toUpperCase()
+      : docId.trim().toUpperCase();
+  const appNo =
+    typeof data.applicationNumber === 'string' && data.applicationNumber.trim().length > 0
+      ? data.applicationNumber.trim().toUpperCase()
+      : sid;
+  const rawMob =
+    typeof data.studentMobile === 'string' || typeof data.studentMobile === 'number'
+      ? normalizeIndianMobileServer(data.studentMobile)
+      : { ok: false as const, error: '' };
+  const masked = rawMob.ok
+    ? `******${rawMob.mobile10.slice(-4)}`
+    : fallbackMaskedMobile || '******';
+
+  return sanitizePublicTrackingRecord(
+    {
+      applicationNumber: appNo,
+      studentId: sid,
+      studentName: data.studentName,
+      fatherName: data.fatherName,
+      studentClass: data.studentClass,
+      course: data.course,
+      batch: data.batch,
+      academicSession: data.academicSession || '2026–2027',
+      status: 'approved',
+      admissionStage: sid ? 'Student ID Generated' : 'Approved',
+      studentStatus: data.status === 'suspended' ? 'suspended' : 'active',
+      maskedMobile: masked,
+      photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : '',
+      photoDataUrl: '',
+      remarks: '',
+      submittedAt: typeof data.approvedAt === 'string' ? data.approvedAt : null,
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : null,
+    },
+    masked
+  );
+}
+
+/**
+ * Simple, secure, parameterized lookup directly against the Firestore `students` collection.
+ * Uses an authorized Bearer token (caller's staff ID token or server IAM token when granted).
+ * Never loosens `firestore.rules`: if the caller is unauthenticated and server IAM is not granted
+ * (e.g. Starter Tier), gracefully returns `[]` so the route resolves from the rules-protected
+ * SHA-256 public projection collections without ever exposing raw student PII or ID card secrets.
+ */
+async function queryStudentsCollectionServer(params: {
+  mode: 'mobile' | 'studentId' | 'applicationRef';
+  mobile10?: string;
+  studentId?: string;
+  applicationRef?: string;
+  authHeader?: string;
+}): Promise<SanitizedPublicTrackingRecord[]> {
+  if (!FIREBASE_CONFIG) return [];
+
+  let bearerToken: string | null = null;
+  if (params.authHeader && params.authHeader.startsWith('Bearer ')) {
+    const candidate = params.authHeader.slice('Bearer '.length).trim();
+    if (candidate.length >= 20) {
+      bearerToken = candidate;
+    }
+  }
+  if (!bearerToken) {
+    bearerToken = await fetchGcpMetadataAccessToken();
+  }
+  if (!bearerToken) return [];
+
+  const dbId = encodeURIComponent(FIREBASE_CONFIG.firestoreDatabaseId || '(default)');
+  const baseDocsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_CONFIG.projectId
+  )}/databases/${dbId}/documents`;
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${bearerToken}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+
+  const results = new Map<string, SanitizedPublicTrackingRecord>();
+
+  const runStructuredStudentsQuery = async (structuredQuery: Record<string, unknown>) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(`${baseDocsUrl}:runQuery`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ structuredQuery }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const rows = (await res.json()) as Array<{
+        document?: { name?: string; fields?: Record<string, FirestoreRestValue> };
+      }>;
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (!row?.document) continue;
+        const decoded = decodeFirestoreDocument(row.document);
+        const mapped = mapStudentDocToPublicTrackingRecord(
+          decoded.id,
+          decoded.data,
+          params.mobile10 ? `******${params.mobile10.slice(-4)}` : '******'
+        );
+        results.set(mapped.studentId || mapped.applicationNumber || decoded.id, mapped);
+      }
+    } catch {
+      // Non-fatal: fallback to rules-protected tracking projections
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (params.mode === 'studentId' && params.studentId) {
+    const safeId = sanitizeDocKeySegment(params.studentId);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`${baseDocsUrl}/students/${encodeURIComponent(safeId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${bearerToken}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          name?: string;
+          fields?: Record<string, FirestoreRestValue>;
+        };
+        const decoded = decodeFirestoreDocument(json);
+        const mapped = mapStudentDocToPublicTrackingRecord(decoded.id, decoded.data);
+        results.set(mapped.studentId || decoded.id, mapped);
+      }
+    } catch {
+      // Non-fatal fallback
+    } finally {
+      clearTimeout(timer);
+    }
+    return Array.from(results.values());
+  }
+
+  if (params.mode === 'applicationRef' && params.applicationRef) {
+    await runStructuredStudentsQuery({
+      from: [{ collectionId: 'students' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'applicationNumber' },
+          op: 'EQUAL',
+          value: { stringValue: params.applicationRef },
+        },
+      },
+      limit: 5,
+    });
+    return Array.from(results.values());
+  }
+
+  if (params.mode === 'mobile' && params.mobile10) {
+    const variants = buildIndianMobileQueryVariants(params.mobile10);
+    const arrayValues = variants.map((v) => ({ stringValue: v }));
+
+    await Promise.all([
+      runStructuredStudentsQuery({
+        from: [{ collectionId: 'students' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'studentMobile' },
+            op: 'IN',
+            value: { arrayValue: { values: arrayValues } },
+          },
+        },
+        limit: 10,
+      }),
+      runStructuredStudentsQuery({
+        from: [{ collectionId: 'students' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'studentWhatsapp' },
+            op: 'IN',
+            value: { arrayValue: { values: arrayValues } },
+          },
+        },
+        limit: 10,
+      }),
+    ]);
+
+    // Legacy numeric mobile field support (if an older record stored studentMobile as integer)
+    if (results.size === 0) {
+      await runStructuredStudentsQuery({
+        from: [{ collectionId: 'students' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'studentMobile' },
+            op: 'EQUAL',
+            value: { integerValue: params.mobile10 },
+          },
+        },
+        limit: 10,
+      });
+    }
+  }
+
+  return Array.from(results.values());
+}
+
 const OWNER_ADMIN_EMAIL_SERVER = 'rikudatabackup@gmail.com';
 
 async function verifyAdminBearerToken(
   authHeader: string | undefined
-): Promise<{ ok: true; uid: string; email: string } | { ok: false; status: number; error: string }> {
+): Promise<
+  | { ok: true; uid: string; email: string; idToken: string }
+  | { ok: false; status: number; error: string }
+> {
   if (!FIREBASE_CONFIG) {
     return { ok: false, status: 503, error: 'Firebase configuration missing on server.' };
   }
@@ -478,7 +891,7 @@ async function verifyAdminBearerToken(
     }
 
     if (user.email.toLowerCase() === OWNER_ADMIN_EMAIL_SERVER.toLowerCase()) {
-      return { ok: true, uid: user.localId, email: user.email };
+      return { ok: true, uid: user.localId, email: user.email, idToken };
     }
 
     // 2. Check /admins/{uid} in Firestore using the caller's own Firebase ID token (subject to firestore.rules)
@@ -492,7 +905,7 @@ async function verifyAdminBearerToken(
       signal: controller.signal,
     });
     if (adminRes.ok) {
-      return { ok: true, uid: user.localId, email: user.email };
+      return { ok: true, uid: user.localId, email: user.email, idToken };
     }
     return { ok: false, status: 403, error: 'Administrator privileges are required.' };
   } catch (err) {
@@ -1332,12 +1745,38 @@ async function startServer(): Promise<void> {
   // -------------------------------------------------------------------------
   // 0. Health & Server-Authoritative IST (Asia/Kolkata) Endpoints
   // -------------------------------------------------------------------------
-  app.get('/api/tracking/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      service: 'tracking-rate-limit',
-      timestamp: Date.now(),
-    });
+  app.get('/api/tracking/health', async (_req: Request, res: Response) => {
+    if (!FIREBASE_CONFIG) {
+      res.status(503).json({
+        ok: false,
+        service: 'student-tracking-api',
+        firebaseConfigured: false,
+        firestoreReachable: false,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    try {
+      const started = Date.now();
+      await fetchFirestorePublicDoc('settings', 'main');
+      res.json({
+        ok: true,
+        service: 'student-tracking-api',
+        firebaseConfigured: true,
+        firestoreReachable: true,
+        latencyMs: Date.now() - started,
+        timestamp: Date.now(),
+      });
+    } catch (err) {
+      recordSystemHealthError('student-tracking-health', 'FIRESTORE_UNREACHABLE', err, 503);
+      res.status(503).json({
+        ok: false,
+        service: 'student-tracking-api',
+        firebaseConfigured: true,
+        firestoreReachable: false,
+        timestamp: Date.now(),
+      });
+    }
   });
 
   app.get('/api/attendance/health', async (_req: Request, res: Response) => {
@@ -1422,52 +1861,12 @@ async function startServer(): Promise<void> {
   });
 
   // -------------------------------------------------------------------------
-  // 1. Search Rate-Limit Check Endpoint (Sliding Window, Fail-Closed)
-  // -------------------------------------------------------------------------
-  app.post('/api/tracking/rate-limit', (req: Request, res: Response) => {
-    const mode = typeof req.body?.mode === 'string' ? req.body.mode.trim().toLowerCase() : '';
-    const rawScope = typeof req.body?.scope === 'string' ? req.body.scope.trim().toLowerCase() : 'tracking';
-    const scope = rawScope === 'attendance' || rawScope === 'admission' ? rawScope : 'tracking';
-
-    if (mode !== 'id' && mode !== 'mobile') {
-      res.status(400).json({
-        allowed: false,
-        code: 'INVALID_MODE',
-        error: 'Invalid search mode. Choose Student ID or Registered Mobile Number.',
-      });
-      return;
-    }
-
-    const ip = getClientIp(req);
-    const bucketKey = `${ip}:${scope}`;
-    const maxAllowed = scope === 'attendance' ? ATTENDANCE_SEARCH_MAX_ATTEMPTS : SEARCH_MAX_ATTEMPTS;
-    const verdict = checkSlidingWindow(searchBuckets, bucketKey, SEARCH_WINDOW_MS, maxAllowed);
-
-    if (!verdict.allowed) {
-      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
-      res.status(429).json({
-        allowed: false,
-        code: 'RATE_LIMITED',
-        error: `Too many search attempts. Please wait ${verdict.retryAfterSeconds} seconds before trying again.`,
-        retryAfterSeconds: verdict.retryAfterSeconds,
-      });
-      return;
-    }
-
-    res.json({
-      allowed: true,
-      remaining: verdict.remaining,
-      windowSeconds: Math.floor(SEARCH_WINDOW_MS / 1000),
-      serverTime: Date.now(),
-    });
-  });
-
-
-
-  // -------------------------------------------------------------------------
-  // 2. Permanent Unified Admission Tracking Search API (3 Modes, Zero Fee/PII Leak)
+  // 1. Unified Student Admission Tracking Search API (3 Modes, Zero Fee/PII Leak)
+  //    Zero rate-limit or OTP dependency — direct, simple, secure Firestore lookup
+  //    against `students` + rules-protected SHA-256 public projections.
   // -------------------------------------------------------------------------
   app.post('/api/tracking/search', async (req: Request, res: Response) => {
+    systemHealthState.studentSearchApi.totalRequests += 1;
     const rawMode = typeof req.body?.mode === 'string' ? req.body.mode.trim() : '';
     const rawQuery = req.body?.query;
     const rawLegacyMobile = req.body?.legacyMobile;
@@ -1490,7 +1889,7 @@ async function startServer(): Promise<void> {
     let effectiveMode: 'mobile' | 'studentId' | 'applicationRef' =
       modeNormalized === 'id' ? 'studentId' : modeNormalized;
     if (modeNormalized === 'id') {
-      const upper = String(rawQuery ?? '').trim().toUpperCase().replace(/^ZOC:/, '');
+      const upper = stripInvisibleChars(String(rawQuery ?? '')).trim().toUpperCase().replace(/^ZOC:/, '');
       if (/^ZOC[0-9]{4}-[0-9]+$/.test(upper)) {
         effectiveMode = 'applicationRef';
       }
@@ -1549,27 +1948,25 @@ async function startServer(): Promise<void> {
       normalizedLegacyMobile = legCheck.mobile10;
     }
 
-    // Server-side sliding-window rate limiting
-    const ip = getClientIp(req);
-    const verdict = checkSlidingWindow(
-      searchBuckets,
-      `${ip}:admission_search`,
-      SEARCH_WINDOW_MS,
-      25
-    );
-    if (!verdict.allowed) {
-      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
-      res.status(429).json({
-        ok: false,
-        code: 'RATE_LIMITED',
-        error: `Too many search attempts. Please wait ${verdict.retryAfterSeconds} seconds before trying again.`,
-        retryAfterSeconds: verdict.retryAfterSeconds,
-      });
-      return;
-    }
-
     try {
+      const [publicBatches, directStudentMatches] = await Promise.all([
+        fetchPublicBatchesCached(),
+        queryStudentsCollectionServer({
+          mode: effectiveMode,
+          mobile10: normalizedMobile || undefined,
+          studentId: normalizedStudentId || undefined,
+          applicationRef: normalizedAppRef || undefined,
+          authHeader: req.headers.authorization,
+        }),
+      ]);
+
       const resolvedMap = new Map<string, SanitizedPublicTrackingRecord>();
+      for (const stuRec of directStudentMatches) {
+        const key = stuRec.applicationNumber || stuRec.studentId;
+        if (key) {
+          resolvedMap.set(key, enrichBatchDetails(stuRec, publicBatches));
+        }
+      }
 
       if (effectiveMode === 'mobile') {
         const mobKey = `mob_${sha256HexServer(normalizedMobile)}`;
@@ -1590,35 +1987,63 @@ async function startServer(): Promise<void> {
               maskedMobile: masked,
             });
             if (resolved) {
-              resolvedMap.set(resolved.applicationNumber || appNo, resolved);
+              resolvedMap.set(
+                resolved.applicationNumber || appNo,
+                enrichBatchDetails(resolved, publicBatches)
+              );
             }
           }
         }
 
-        // Safety net: also check attendanceLookupIndex for approved students linked to this mobile
-        if (resolvedMap.size === 0) {
-          const attMobKey = `attmob_${sha256HexServer(normalizedMobile)}`;
-          const attDoc = await fetchFirestorePublicDoc('attendanceLookupIndex', attMobKey);
-          if (attDoc.exists && Array.isArray(attDoc.data.entries)) {
-            for (const rawEntry of attDoc.data.entries as Array<Record<string, unknown>>) {
-              const sid =
-                typeof rawEntry?.studentId === 'string'
-                  ? sanitizeDocKeySegment(rawEntry.studentId.trim().toUpperCase())
-                  : '';
-              if (!sid) continue;
-              const rec = await resolveTrackingProfileServer({
+        // Fallback to attendanceLookupIndex (approved students indexed by normalized mobile SHA-256)
+        const attMobKey = `attmob_${sha256HexServer(normalizedMobile)}`;
+        const attDoc = await fetchFirestorePublicDoc('attendanceLookupIndex', attMobKey);
+        if (attDoc.exists && Array.isArray(attDoc.data.entries)) {
+          for (const rawEntry of attDoc.data.entries as Array<Record<string, unknown>>) {
+            const sid =
+              typeof rawEntry?.studentId === 'string'
+                ? sanitizeDocKeySegment(rawEntry.studentId.trim().toUpperCase())
+                : '';
+            if (!sid) continue;
+            // Avoid duplicates if already matched via direct students query or trackingIndex
+            const alreadyMatched = Array.from(resolvedMap.values()).some(
+              (r) => r.studentId.toUpperCase() === sid
+            );
+            if (alreadyMatched) continue;
+
+            const rec =
+              (await resolveTrackingProfileServer({
                 studentIdHint: sid,
                 knownMobile10: normalizedMobile,
                 maskedMobile: masked,
-              });
-              if (rec) {
-                resolvedMap.set(rec.studentId || sid, rec);
-              }
-            }
+              })) ||
+              sanitizePublicTrackingRecord(
+                {
+                  applicationNumber: sid,
+                  studentId: sid,
+                  studentName: rawEntry.studentName,
+                  fatherName: rawEntry.fatherName,
+                  studentClass: rawEntry.studentClass,
+                  course: rawEntry.course,
+                  batch: rawEntry.batch,
+                  academicSession: '2026–2027',
+                  status: 'approved',
+                  admissionStage: 'Student ID Generated',
+                  studentStatus: 'active',
+                  maskedMobile: rawEntry.maskedMobile || masked,
+                  photoUrl: rawEntry.photoUrl || '',
+                  photoDataUrl: rawEntry.photoDataUrl || '',
+                },
+                masked
+              );
+            resolvedMap.set(rec.applicationNumber || rec.studentId || sid, enrichBatchDetails(rec, publicBatches));
           }
         }
 
         const records = Array.from(resolvedMap.values());
+        systemHealthState.studentSearchApi.successCount += 1;
+        systemHealthState.studentSearchApi.lastSuccessAt = new Date().toISOString();
+
         if (records.length === 0) {
           res.status(404).json({
             ok: false,
@@ -1639,6 +2064,21 @@ async function startServer(): Promise<void> {
 
       // Mode: studentId OR applicationRef
       const code = effectiveMode === 'studentId' ? normalizedStudentId : normalizedAppRef;
+
+      // If direct `students` lookup already resolved the record, return it immediately
+      if (resolvedMap.size > 0) {
+        const records = Array.from(resolvedMap.values());
+        systemHealthState.studentSearchApi.successCount += 1;
+        systemHealthState.studentSearchApi.lastSuccessAt = new Date().toISOString();
+        res.json({
+          ok: true,
+          mode: effectiveMode,
+          maskedMobile: records[0].maskedMobile,
+          records,
+        });
+        return;
+      }
+
       const codeKey = `id_${sha256HexServer(sanitizeDocKeySegment(code))}`;
       const idxDoc = await fetchFirestorePublicDoc('trackingIndex', codeKey);
 
@@ -1673,11 +2113,17 @@ async function startServer(): Promise<void> {
             maskedMobile,
           });
           if (rec) {
-            resolvedMap.set(rec.applicationNumber || rec.studentId || code, rec);
+            resolvedMap.set(
+              rec.applicationNumber || rec.studentId || code,
+              enrichBatchDetails(rec, publicBatches)
+            );
           }
         }
 
         const records = Array.from(resolvedMap.values());
+        systemHealthState.studentSearchApi.successCount += 1;
+        systemHealthState.studentSearchApi.lastSuccessAt = new Date().toISOString();
+
         if (records.length > 0) {
           res.json({
             ok: true,
@@ -1721,12 +2167,15 @@ async function startServer(): Promise<void> {
         studentIdHint: effectiveMode === 'studentId' ? code : '',
         knownMobile10: normalizedLegacyMobile,
       });
+      systemHealthState.studentSearchApi.successCount += 1;
+      systemHealthState.studentSearchApi.lastSuccessAt = new Date().toISOString();
+
       if (directRec) {
         res.json({
           ok: true,
           mode: effectiveMode,
           maskedMobile: directRec.maskedMobile,
-          records: [directRec],
+          records: [enrichBatchDetails(directRec, publicBatches)],
         });
         return;
       }
@@ -1737,14 +2186,16 @@ async function startServer(): Promise<void> {
         error: 'Application Not Found.',
       });
     } catch (err) {
-      console.error(
-        `[tracking-search] upstream error mode=${effectiveMode}:`,
-        err instanceof Error ? err.message : err
-      );
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(`[tracking-search] upstream error mode=${effectiveMode}:`, errMsg);
+      systemHealthState.studentSearchApi.errorCount += 1;
+      systemHealthState.studentSearchApi.lastErrorAt = new Date().toISOString();
+      systemHealthState.studentSearchApi.lastErrorMessage = sanitizeTelemetryMessage(errMsg);
+      recordSystemHealthError('student-search-api', 'FIRESTORE_QUERY_FAILED', errMsg, 503);
       res.status(503).json({
         ok: false,
         code: 'SERVICE_UNAVAILABLE',
-        error: 'Temporary Server Error. Please try again in a moment.',
+        error: 'Unable to connect to student database right now. Please try again in a moment.',
       });
     }
   });
@@ -2356,6 +2807,744 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // -------------------------------------------------------------------------
+  // 6. Admin-Only Atomic Attendance ENTRY & EXIT APIs (Firestore Rules Enforced)
+  // -------------------------------------------------------------------------
+  function buildBatchSlugServer(raw: string): string {
+    return (
+      raw
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 48) || 'default_batch'
+    );
+  }
+
+  function resolveBatchInfoServer(
+    studentBatch: string,
+    batches: CachedBatchSummary[]
+  ): { batchId: string; batchTiming: string } {
+    const clean = (studentBatch || 'Regular Batch').trim();
+    const norm = clean.toLowerCase();
+    const matched = batches.find(
+      (b) =>
+        b.timing.toLowerCase() === norm ||
+        b.name.toLowerCase() === norm ||
+        b.id.toLowerCase() === norm
+    );
+    if (matched) {
+      return {
+        batchId: sanitizeDocKeySegment(matched.id),
+        batchTiming: matched.timing || clean,
+      };
+    }
+    return {
+      batchId: sanitizeDocKeySegment(`batch_${buildBatchSlugServer(clean)}`),
+      batchTiming: clean,
+    };
+  }
+
+  async function fetchAdminFirestoreDoc(
+    collectionName: string,
+    docId: string,
+    idToken: string
+  ): Promise<
+    | { exists: true; id: string; data: Record<string, unknown>; name: string; updateTime?: string }
+    | { exists: false }
+  > {
+    if (!FIREBASE_CONFIG) {
+      throw new FirestoreUpstreamError('Firebase configuration missing.', 503);
+    }
+    const dbId = encodeURIComponent(FIREBASE_CONFIG.firestoreDatabaseId || '(default)');
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_CONFIG.projectId
+    )}/databases/${dbId}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${idToken}`, Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (res.status === 404) return { exists: false };
+      if (!res.ok) {
+        throw new FirestoreUpstreamError(
+          `Firestore read failed for ${collectionName} (HTTP ${res.status}).`,
+          res.status === 401 || res.status === 403 ? res.status : 503
+        );
+      }
+      const raw = (await res.json()) as {
+        name?: string;
+        updateTime?: string;
+        fields?: Record<string, FirestoreRestValue>;
+      };
+      const decoded = decodeFirestoreDocument(raw);
+      return {
+        exists: true,
+        id: decoded.id,
+        data: decoded.data,
+        name: raw.name || '',
+        updateTime: raw.updateTime,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function formatServerTimestampIst(rawVal: unknown): string {
+    if (!rawVal) return '—';
+    const d =
+      typeof rawVal === 'string' || typeof rawVal === 'number'
+        ? new Date(rawVal)
+        : rawVal instanceof Date
+        ? rawVal
+        : null;
+    if (!d || Number.isNaN(d.getTime())) return '—';
+    return (
+      new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      }).format(d) + ' IST'
+    );
+  }
+
+  async function resolveStaffStudentDoc(
+    rawId: string,
+    idToken: string
+  ): Promise<
+    | { ok: true; studentId: string; data: Record<string, unknown> }
+    | { ok: false; status: number; code: string; error: string }
+  > {
+    const stuDoc = await fetchAdminFirestoreDoc('students', rawId, idToken);
+    if (stuDoc.exists) {
+      return { ok: true, studentId: rawId, data: stuDoc.data };
+    }
+    const appDoc = await fetchAdminFirestoreDoc('applications', rawId, idToken);
+    if (appDoc.exists) {
+      const appStatus = String(appDoc.data.status || '');
+      if (appStatus === 'pending') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REJECTED_PENDING',
+          error: 'Admission application is still pending approval.',
+        };
+      }
+      if (appStatus === 'approved' && typeof appDoc.data.studentId === 'string' && appDoc.data.studentId.trim()) {
+        const resolvedId = appDoc.data.studentId.trim().toUpperCase();
+        const linkedStu = await fetchAdminFirestoreDoc('students', resolvedId, idToken);
+        if (linkedStu.exists) {
+          return { ok: true, studentId: resolvedId, data: linkedStu.data };
+        }
+      }
+    }
+    return {
+      ok: false,
+      status: 404,
+      code: 'STUDENT_NOT_FOUND',
+      error: 'No approved student record matches this QR code.',
+    };
+  }
+
+  app.post('/api/attendance/entry', async (req: Request, res: Response) => {
+    systemHealthState.entryApi.totalCount += 1;
+    const authCheck = await verifyStaffBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({
+        ok: false,
+        code: authCheck.status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        error: authCheck.error,
+      });
+      return;
+    }
+
+    const idCheck = normalizeStudentIdServer(req.body?.studentId);
+    if (!idCheck.ok) {
+      res.status(400).json({ ok: false, code: 'INVALID_STUDENT_ID', error: idCheck.error });
+      return;
+    }
+    if (!FIREBASE_CONFIG) {
+      res.status(503).json({ ok: false, code: 'CONFIG_MISSING', error: 'Firebase configuration missing.' });
+      return;
+    }
+
+    const serverIst = getCurrentIstInfo();
+    const dbId = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+    const docRoot = `projects/${FIREBASE_CONFIG.projectId}/databases/${dbId}/documents`;
+
+    try {
+      const [stuLookup, batches] = await Promise.all([
+        resolveStaffStudentDoc(idCheck.studentId, authCheck.idToken),
+        fetchPublicBatchesCached(),
+      ]);
+      if (!stuLookup.ok) {
+        res.status(stuLookup.status).json({ ok: false, code: stuLookup.code, error: stuLookup.error });
+        return;
+      }
+      if (stuLookup.data.status !== 'active') {
+        res.status(409).json({
+          ok: false,
+          code: 'STUDENT_SUSPENDED',
+          error: 'Student ID is suspended. Attendance cannot be recorded.',
+        });
+        return;
+      }
+
+      const resolvedStudentId = stuLookup.studentId;
+      const studentName = String(stuLookup.data.studentName || 'Student').trim().slice(0, 120);
+      const studentClass = String(stuLookup.data.studentClass || 'Class').trim().slice(0, 40);
+      const course = String(stuLookup.data.course || 'Chemistry').trim().slice(0, 100);
+      const batchStr = String(stuLookup.data.batch || 'Regular Batch').trim().slice(0, 80);
+      const resolvedBatch = resolveBatchInfoServer(batchStr, batches);
+      const attendanceId = sanitizeDocKeySegment(
+        `att_${resolvedStudentId}_${resolvedBatch.batchId}_${serverIst.date}`
+      );
+
+      const existingAtt = await fetchAdminFirestoreDoc('attendance', attendanceId, authCheck.idToken);
+      if (existingAtt.exists && existingAtt.data.attendanceStatus === 'Present') {
+        const hasExit = Boolean(existingAtt.data.exitTime);
+        res.status(409).json({
+          ok: false,
+          code: hasExit ? 'ALREADY_EXITED' : 'ALREADY_PRESENT',
+          title: 'DUPLICATE ENTRY PREVENTED',
+          error: hasExit
+            ? 'Attendance entry and exit are already recorded for today.'
+            : 'Entry already recorded today. Switch to EXIT MODE to record exit.',
+          attendanceId,
+          attendanceDate: serverIst.date,
+          entryTime: existingAtt.data.entryTime || null,
+          exitTime: existingAtt.data.exitTime || null,
+          entryTimeLabel: formatServerTimestampIst(existingAtt.data.entryTime),
+          exitTimeLabel: existingAtt.data.exitTime ? formatServerTimestampIst(existingAtt.data.exitTime) : undefined,
+        });
+        return;
+      }
+
+      const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        FIREBASE_CONFIG.projectId
+      )}/databases/${encodeURIComponent(dbId)}/documents:commit`;
+      const attDocPath = `${docRoot}/attendance/${attendanceId}`;
+
+      const isConvertingAbsent =
+        existingAtt.exists &&
+        existingAtt.data.attendanceStatus === 'Absent' &&
+        !existingAtt.data.entryTime &&
+        !existingAtt.data.exitTime;
+
+      const commitBody = isConvertingAbsent
+        ? {
+            writes: [
+              {
+                update: {
+                  name: attDocPath,
+                  fields: {
+                    attendanceStatus: { stringValue: 'Present' },
+                    source: { stringValue: 'qr' },
+                    lastModifiedBy: { stringValue: authCheck.email },
+                    correctionReason: { stringValue: 'Student checked in via ENTRY mode QR scanner' },
+                  },
+                },
+                updateMask: {
+                  fieldPaths: ['attendanceStatus', 'source', 'lastModifiedBy', 'correctionReason'],
+                },
+                currentDocument: existingAtt.updateTime
+                  ? { updateTime: existingAtt.updateTime }
+                  : { exists: true },
+                updateTransforms: [
+                  { fieldPath: 'entryTime', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+              },
+            ],
+          }
+        : {
+            writes: [
+              {
+                update: {
+                  name: attDocPath,
+                  fields: {
+                    attendanceId: { stringValue: attendanceId },
+                    studentId: { stringValue: resolvedStudentId },
+                    studentName: { stringValue: studentName },
+                    batchId: { stringValue: resolvedBatch.batchId },
+                    batchTiming: { stringValue: resolvedBatch.batchTiming.slice(0, 80) },
+                    class: { stringValue: studentClass },
+                    course: { stringValue: course },
+                    attendanceDate: { stringValue: serverIst.date },
+                    attendanceStatus: { stringValue: 'Present' },
+                    source: { stringValue: 'qr' },
+                    recordedBy: { stringValue: authCheck.email },
+                  },
+                },
+                currentDocument: { exists: false },
+                updateTransforms: [
+                  { fieldPath: 'entryTime', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+              },
+            ],
+          };
+
+      const commitRes = await fetch(commitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authCheck.idToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(commitBody),
+      });
+
+      if (!commitRes.ok) {
+        const errText = await commitRes.text().catch(() => '');
+        // Atomic precondition failure means another concurrent ENTRY scan won the race
+        if (
+          commitRes.status === 409 ||
+          commitRes.status === 400 && /ALREADY_EXISTS|FAILED_PRECONDITION/i.test(errText)
+        ) {
+          const latestAtt = await fetchAdminFirestoreDoc('attendance', attendanceId, authCheck.idToken).catch(
+            () => ({ exists: false as const })
+          );
+          res.status(409).json({
+            ok: false,
+            code: 'ALREADY_PRESENT',
+            title: 'DUPLICATE ENTRY PREVENTED',
+            error: 'Entry already recorded today. Switch to EXIT MODE to record exit.',
+            attendanceId,
+            attendanceDate: serverIst.date,
+            entryTime: latestAtt.exists ? latestAtt.data.entryTime || null : null,
+            entryTimeLabel: latestAtt.exists ? formatServerTimestampIst(latestAtt.data.entryTime) : undefined,
+          });
+          return;
+        }
+        throw new FirestoreUpstreamError(
+          `Attendance entry commit failed (HTTP ${commitRes.status}): ${errText.slice(0, 140)}`,
+          503
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      systemHealthState.entryApi.successCount += 1;
+      systemHealthState.entryApi.lastSuccessAt = nowIso;
+      systemHealthState.lastSuccessfulAttendance = {
+        type: 'ENTRY',
+        studentId: resolvedStudentId,
+        studentName,
+        batchTiming: resolvedBatch.batchTiming,
+        attendanceDate: serverIst.date,
+        timestampIso: nowIso,
+        recordedBy: authCheck.email,
+      };
+
+      res.json({
+        ok: true,
+        outcome: 'MARKED_PRESENT',
+        scanMode: 'ENTRY',
+        title: 'ENTRY SUCCESSFUL',
+        message: `Entry recorded for ${resolvedBatch.batchTiming} at ${serverIst.time} IST.`,
+        attendanceId,
+        attendanceDate: serverIst.date,
+        studentId: resolvedStudentId,
+        studentName,
+        class: studentClass,
+        batchTiming: resolvedBatch.batchTiming,
+        entryTimeLabel: `${serverIst.time} IST`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      systemHealthState.entryApi.errorCount += 1;
+      systemHealthState.entryApi.lastErrorAt = new Date().toISOString();
+      systemHealthState.entryApi.lastErrorMessage = sanitizeTelemetryMessage(msg);
+      recordSystemHealthError('attendance-entry-api', 'ENTRY_COMMIT_FAILED', msg, 503);
+      res.status(err instanceof FirestoreUpstreamError ? err.status : 503).json({
+        ok: false,
+        code: 'ENTRY_FAILED',
+        error: 'Unable to record attendance entry. Please try again.',
+      });
+    }
+  });
+
+  app.post('/api/attendance/exit', async (req: Request, res: Response) => {
+    systemHealthState.exitApi.totalCount += 1;
+    const authCheck = await verifyStaffBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({
+        ok: false,
+        code: authCheck.status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        error: authCheck.error,
+      });
+      return;
+    }
+
+    const idCheck = normalizeStudentIdServer(req.body?.studentId);
+    if (!idCheck.ok) {
+      res.status(400).json({ ok: false, code: 'INVALID_STUDENT_ID', error: idCheck.error });
+      return;
+    }
+    if (!FIREBASE_CONFIG) {
+      res.status(503).json({ ok: false, code: 'CONFIG_MISSING', error: 'Firebase configuration missing.' });
+      return;
+    }
+
+    const serverIst = getCurrentIstInfo();
+    const dbId = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+    const docRoot = `projects/${FIREBASE_CONFIG.projectId}/databases/${dbId}/documents`;
+
+    try {
+      const [stuLookup, batches] = await Promise.all([
+        resolveStaffStudentDoc(idCheck.studentId, authCheck.idToken),
+        fetchPublicBatchesCached(),
+      ]);
+      if (!stuLookup.ok) {
+        res.status(stuLookup.status).json({ ok: false, code: stuLookup.code, error: stuLookup.error });
+        return;
+      }
+      if (stuLookup.data.status !== 'active') {
+        res.status(409).json({
+          ok: false,
+          code: 'STUDENT_SUSPENDED',
+          error: 'Student ID is suspended. Attendance cannot be recorded.',
+        });
+        return;
+      }
+
+      const resolvedStudentId = stuLookup.studentId;
+      const studentName = String(stuLookup.data.studentName || 'Student').trim().slice(0, 120);
+      const studentClass = String(stuLookup.data.studentClass || 'Class').trim().slice(0, 40);
+      const batchStr = String(stuLookup.data.batch || 'Regular Batch').trim().slice(0, 80);
+      const resolvedBatch = resolveBatchInfoServer(batchStr, batches);
+      const attendanceId = sanitizeDocKeySegment(
+        `att_${resolvedStudentId}_${resolvedBatch.batchId}_${serverIst.date}`
+      );
+
+      const existingAtt = await fetchAdminFirestoreDoc('attendance', attendanceId, authCheck.idToken);
+      if (
+        !existingAtt.exists ||
+        existingAtt.data.attendanceStatus !== 'Present' ||
+        !existingAtt.data.entryTime
+      ) {
+        res.status(404).json({
+          ok: false,
+          code: 'NO_ACTIVE_ENTRY',
+          title: 'NO ACTIVE ENTRY FOUND',
+          error: 'NO ACTIVE ENTRY FOUND. PLEASE RECORD ENTRY FIRST.',
+        });
+        return;
+      }
+
+      if (existingAtt.data.exitTime) {
+        res.status(409).json({
+          ok: false,
+          code: 'ALREADY_EXITED',
+          title: 'EXIT ALREADY RECORDED',
+          error: 'EXIT ALREADY RECORDED.',
+          attendanceId,
+          attendanceDate: serverIst.date,
+          entryTime: existingAtt.data.entryTime,
+          exitTime: existingAtt.data.exitTime,
+          entryTimeLabel: formatServerTimestampIst(existingAtt.data.entryTime),
+          exitTimeLabel: formatServerTimestampIst(existingAtt.data.exitTime),
+        });
+        return;
+      }
+
+      const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        FIREBASE_CONFIG.projectId
+      )}/databases/${encodeURIComponent(dbId)}/documents:commit`;
+      const attDocPath = `${docRoot}/attendance/${attendanceId}`;
+
+      // Optimistic concurrency via updateTime prevents two simultaneous EXIT scans from overwriting exitTime
+      const commitBody = {
+        writes: [
+          {
+            update: {
+              name: attDocPath,
+              fields: {
+                source: { stringValue: 'qr' },
+                lastModifiedBy: { stringValue: authCheck.email },
+              },
+            },
+            updateMask: {
+              fieldPaths: ['source', 'lastModifiedBy'],
+            },
+            currentDocument: existingAtt.updateTime
+              ? { updateTime: existingAtt.updateTime }
+              : { exists: true },
+            updateTransforms: [
+              { fieldPath: 'exitTime', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      };
+
+      const commitRes = await fetch(commitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authCheck.idToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(commitBody),
+      });
+
+      if (!commitRes.ok) {
+        const errText = await commitRes.text().catch(() => '');
+        if (
+          commitRes.status === 409 ||
+          (commitRes.status === 400 && /FAILED_PRECONDITION/i.test(errText))
+        ) {
+          const latestAtt = await fetchAdminFirestoreDoc('attendance', attendanceId, authCheck.idToken).catch(
+            () => ({ exists: false as const })
+          );
+          res.status(409).json({
+            ok: false,
+            code: 'ALREADY_EXITED',
+            title: 'EXIT ALREADY RECORDED',
+            error: 'EXIT ALREADY RECORDED.',
+            attendanceId,
+            attendanceDate: serverIst.date,
+            entryTime: latestAtt.exists ? latestAtt.data.entryTime || null : existingAtt.data.entryTime,
+            exitTime: latestAtt.exists ? latestAtt.data.exitTime || null : null,
+            entryTimeLabel: formatServerTimestampIst(existingAtt.data.entryTime),
+            exitTimeLabel: latestAtt.exists ? formatServerTimestampIst(latestAtt.data.exitTime) : undefined,
+          });
+          return;
+        }
+        throw new FirestoreUpstreamError(
+          `Attendance exit commit failed (HTTP ${commitRes.status}): ${errText.slice(0, 140)}`,
+          503
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      systemHealthState.exitApi.successCount += 1;
+      systemHealthState.exitApi.lastSuccessAt = nowIso;
+      systemHealthState.lastSuccessfulAttendance = {
+        type: 'EXIT',
+        studentId: resolvedStudentId,
+        studentName,
+        batchTiming: resolvedBatch.batchTiming,
+        attendanceDate: serverIst.date,
+        timestampIso: nowIso,
+        recordedBy: authCheck.email,
+      };
+
+      res.json({
+        ok: true,
+        outcome: 'EXIT_RECORDED',
+        scanMode: 'EXIT',
+        title: 'EXIT SUCCESSFUL',
+        message: `Exit recorded at ${serverIst.time} IST.`,
+        attendanceId,
+        attendanceDate: serverIst.date,
+        studentId: resolvedStudentId,
+        studentName,
+        class: studentClass,
+        batchTiming: resolvedBatch.batchTiming,
+        entryTimeLabel: formatServerTimestampIst(existingAtt.data.entryTime),
+        exitTimeLabel: `${serverIst.time} IST`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      systemHealthState.exitApi.errorCount += 1;
+      systemHealthState.exitApi.lastErrorAt = new Date().toISOString();
+      systemHealthState.exitApi.lastErrorMessage = sanitizeTelemetryMessage(msg);
+      recordSystemHealthError('attendance-exit-api', 'EXIT_COMMIT_FAILED', msg, 503);
+      res.status(err instanceof FirestoreUpstreamError ? err.status : 503).json({
+        ok: false,
+        code: 'EXIT_FAILED',
+        error: 'Unable to record attendance exit. Please try again.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. Admin/Staff Telemetry Event Receiver & Live System Health Monitor
+  // -------------------------------------------------------------------------
+  app.post('/api/admin/telemetry/event', async (req: Request, res: Response) => {
+    const authCheck = await verifyStaffBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+      return;
+    }
+
+    const type = typeof req.body?.type === 'string' ? req.body.type.trim() : '';
+    const nowIso = new Date().toISOString();
+
+    if (type === 'scanner_ready') {
+      systemHealthState.qrScanner.status = 'active';
+      systemHealthState.qrScanner.lastActiveAt = nowIso;
+      systemHealthState.qrScanner.lastErrorMessage = '';
+      if (typeof req.body?.facingMode === 'string') {
+        systemHealthState.qrScanner.lastCameraFacing = req.body.facingMode.slice(0, 24);
+      }
+    } else if (type === 'scanner_error') {
+      const errMsg = sanitizeTelemetryMessage(req.body?.message || 'Camera error');
+      systemHealthState.qrScanner.status = 'error';
+      systemHealthState.qrScanner.lastErrorMessage = errMsg;
+      recordSystemHealthError('qr-scanner', 'CAMERA_ERROR', errMsg);
+    } else if (type === 'entry_success') {
+      systemHealthState.entryApi.totalCount += 1;
+      systemHealthState.entryApi.successCount += 1;
+      systemHealthState.entryApi.lastSuccessAt = nowIso;
+      systemHealthState.qrScanner.status = 'active';
+      systemHealthState.qrScanner.lastActiveAt = nowIso;
+      systemHealthState.lastSuccessfulAttendance = {
+        type: 'ENTRY',
+        studentId: String(req.body?.studentId || '').slice(0, 64),
+        studentName: String(req.body?.studentName || 'Student').slice(0, 120),
+        batchTiming: String(req.body?.batchTiming || '').slice(0, 80),
+        attendanceDate: String(req.body?.attendanceDate || getCurrentIstInfo().date).slice(0, 20),
+        timestampIso: nowIso,
+        recordedBy: authCheck.email,
+      };
+    } else if (type === 'entry_error') {
+      const errMsg = sanitizeTelemetryMessage(req.body?.message || 'Entry write failed');
+      systemHealthState.entryApi.totalCount += 1;
+      systemHealthState.entryApi.errorCount += 1;
+      systemHealthState.entryApi.lastErrorAt = nowIso;
+      systemHealthState.entryApi.lastErrorMessage = errMsg;
+      recordSystemHealthError('attendance-entry', 'ENTRY_ERROR', errMsg);
+    } else if (type === 'exit_success') {
+      systemHealthState.exitApi.totalCount += 1;
+      systemHealthState.exitApi.successCount += 1;
+      systemHealthState.exitApi.lastSuccessAt = nowIso;
+      systemHealthState.qrScanner.status = 'active';
+      systemHealthState.qrScanner.lastActiveAt = nowIso;
+      systemHealthState.lastSuccessfulAttendance = {
+        type: 'EXIT',
+        studentId: String(req.body?.studentId || '').slice(0, 64),
+        studentName: String(req.body?.studentName || 'Student').slice(0, 120),
+        batchTiming: String(req.body?.batchTiming || '').slice(0, 80),
+        attendanceDate: String(req.body?.attendanceDate || getCurrentIstInfo().date).slice(0, 20),
+        timestampIso: nowIso,
+        recordedBy: authCheck.email,
+      };
+    } else if (type === 'exit_error') {
+      const errMsg = sanitizeTelemetryMessage(req.body?.message || 'Exit write failed');
+      systemHealthState.exitApi.totalCount += 1;
+      systemHealthState.exitApi.errorCount += 1;
+      systemHealthState.exitApi.lastErrorAt = nowIso;
+      systemHealthState.exitApi.lastErrorMessage = errMsg;
+      recordSystemHealthError('attendance-exit', 'EXIT_ERROR', errMsg);
+    }
+
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/system-health', async (req: Request, res: Response) => {
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({
+        ok: false,
+        code: authCheck.status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+        error: authCheck.error,
+      });
+      return;
+    }
+
+    const checkedAtIso = new Date().toISOString();
+    const firebaseConfigured = Boolean(FIREBASE_CONFIG);
+    let firestoreReachable = false;
+    let firestoreLatencyMs: number | null = null;
+    let firestoreMessage = 'Firebase configuration missing on server.';
+
+    if (FIREBASE_CONFIG) {
+      const startMs = Date.now();
+      try {
+        await fetchFirestorePublicDoc('settings', 'main');
+        firestoreReachable = true;
+        firestoreLatencyMs = Date.now() - startMs;
+        firestoreMessage = `Connected to Firestore database (${FIREBASE_CONFIG.firestoreDatabaseId || '(default)'}) in ${firestoreLatencyMs} ms.`;
+      } catch (err) {
+        firestoreReachable = false;
+        firestoreMessage = sanitizeTelemetryMessage(
+          err instanceof Error ? err.message : 'Unable to reach Cloud Firestore.'
+        );
+        recordSystemHealthError('firestore-probe', 'PROBE_FAILED', firestoreMessage, 503);
+      }
+    }
+
+    const deriveStatus = (
+      errorCount: number,
+      lastErrorAt: string | null,
+      lastSuccessAt: string | null,
+      fallback: 'healthy' | 'idle'
+    ): 'healthy' | 'degraded' | 'error' | 'idle' => {
+      if (!firestoreReachable) return 'error';
+      if (errorCount > 0 && lastErrorAt && (!lastSuccessAt || lastErrorAt > lastSuccessAt)) {
+        return 'degraded';
+      }
+      if (lastSuccessAt) return 'healthy';
+      return fallback;
+    };
+
+    res.json({
+      ok: true,
+      checkedAtIso,
+      serverUptimeSeconds: Math.floor((Date.now() - SERVER_BOOT_TIME_MS) / 1000),
+      projectId: FIREBASE_CONFIG?.projectId || 'Not Configured',
+      databaseId: FIREBASE_CONFIG?.firestoreDatabaseId || '(default)',
+      firebaseConnection: {
+        status: firebaseConfigured ? (firestoreReachable ? 'healthy' : 'error') : 'error',
+        configured: firebaseConfigured,
+        message: firebaseConfigured
+          ? `Firebase project ${FIREBASE_CONFIG?.projectId} initialized.`
+          : 'firebase-applet-config.json is missing or incomplete.',
+      },
+      firestoreStatus: {
+        status: firestoreReachable ? 'healthy' : 'error',
+        reachable: firestoreReachable,
+        latencyMs: firestoreLatencyMs,
+        message: firestoreMessage,
+      },
+      studentSearchApi: {
+        status: deriveStatus(
+          systemHealthState.studentSearchApi.errorCount,
+          systemHealthState.studentSearchApi.lastErrorAt,
+          systemHealthState.studentSearchApi.lastSuccessAt,
+          'healthy'
+        ),
+        ...systemHealthState.studentSearchApi,
+      },
+      qrScanner: {
+        ...systemHealthState.qrScanner,
+      },
+      entryApi: {
+        status: deriveStatus(
+          systemHealthState.entryApi.errorCount,
+          systemHealthState.entryApi.lastErrorAt,
+          systemHealthState.entryApi.lastSuccessAt,
+          'healthy'
+        ),
+        ...systemHealthState.entryApi,
+      },
+      exitApi: {
+        status: deriveStatus(
+          systemHealthState.exitApi.errorCount,
+          systemHealthState.exitApi.lastErrorAt,
+          systemHealthState.exitApi.lastSuccessAt,
+          'healthy'
+        ),
+        ...systemHealthState.exitApi,
+      },
+      rateLimiter: {
+        mode: 'Removed for Student Tracking (direct Firestore lookup, zero OTP/rate-limit dependency)',
+        windowSeconds: Math.floor(SEARCH_WINDOW_MS / 1000),
+        maxSearchPerWindow: ATTENDANCE_SEARCH_MAX_ATTEMPTS,
+        activeBuckets: searchBuckets.size,
+      },
+      lastSuccessfulAttendance: systemHealthState.lastSuccessfulAttendance,
+      recentErrors: systemHealthState.recentErrors,
+    });
+  });
+
   // Catch unknown /api routes with JSON 404 (never fall through to HTML SPA)
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({
@@ -2381,9 +3570,10 @@ async function startServer(): Promise<void> {
       });
       return;
     }
+    recordSystemHealthError('api-server', 'UNHANDLED_API_ERROR', err, 503);
     res.status(503).json({
       code: 'SERVICE_UNAVAILABLE',
-      error: 'Verification service temporarily unavailable. Please try again.',
+      error: 'Temporary server error. Please try again in a moment.',
     });
   });
 

@@ -884,9 +884,9 @@ service cloud.firestore {
     }
 
     match /scanHistory/{scanId} {
-      allow get: if isValidId(scanId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(scanId) && isValidScanHistory(incoming()) && incoming().scannedAt == request.time && isAdmin();
+      allow get: if isValidId(scanId) && (isAdmin() || isTeacher());
+      allow list: if isAdmin() || isTeacher();
+      allow create: if isValidId(scanId) && isValidScanHistory(incoming()) && incoming().scannedAt == request.time && (isAdmin() || isTeacher());
       allow update: if false;
       allow delete: if isValidId(scanId) && isAdmin();
     }
@@ -981,8 +981,8 @@ service cloud.firestore {
     }
 
     match /attendance/{attendanceId} {
-      allow get: if isValidId(attendanceId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(attendanceId) && (isAdmin() || isTeacher());
+      allow list: if isAdmin() || isTeacher();
       allow create: if isValidId(attendanceId)
         && isValidAttendanceRecord(incoming())
         && incoming().attendanceId == attendanceId
@@ -990,16 +990,17 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/students/$(incoming().studentId))
         && (
-          incoming().source == 'manual'
+          (isAdmin() && incoming().source == 'manual')
           || (
-            incoming().source == 'qr'
+            (isAdmin() || isTeacher())
+            && incoming().source == 'qr'
             && incoming().attendanceStatus == 'Present'
             && ('entryTime' in incoming())
             && incoming().entryTime == request.time
+            && (!('exitTime' in incoming()) || incoming().exitTime == null)
             && get(/databases/$(database)/documents/students/$(incoming().studentId)).data.status == 'active'
           )
-        )
-        && isAdmin();
+        );
       allow update: if isValidId(attendanceId)
         && isValidAttendanceRecord(incoming())
         && incoming().attendanceId == existing().attendanceId
@@ -1009,16 +1010,31 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().source == 'manual'
+          (isAdmin() && incoming().source == 'manual')
           || (
-            incoming().source == 'qr'
+            (isAdmin() || isTeacher())
+            && incoming().source == 'qr'
             && incoming().attendanceStatus == 'Present'
+            && ('entryTime' in existing())
+            && existing().entryTime != null
+            && ('entryTime' in incoming())
+            && incoming().entryTime == existing().entryTime
             && ('exitTime' in incoming())
             && incoming().exitTime == request.time
             && (!('exitTime' in existing()) || existing().exitTime == null)
           )
-        )
-        && isAdmin();
+          || (
+            (isAdmin() || isTeacher())
+            && incoming().source == 'qr'
+            && incoming().attendanceStatus == 'Present'
+            && existing().attendanceStatus == 'Absent'
+            && (!('entryTime' in existing()) || existing().entryTime == null)
+            && (!('exitTime' in existing()) || existing().exitTime == null)
+            && ('entryTime' in incoming())
+            && incoming().entryTime == request.time
+            && (!('exitTime' in incoming()) || incoming().exitTime == null)
+          )
+        );
       allow delete: if isValidId(attendanceId) && isAdmin();
     }
 
@@ -1049,17 +1065,17 @@ service cloud.firestore {
 
     match /studentAttendancePublic/{attendanceKey} {
       allow get: if isValidId(attendanceKey);
-      allow list: if isAdmin();
+      allow list: if isAdmin() || isTeacher();
       allow create: if isValidId(attendanceKey)
         && isValidStudentAttendancePublic(incoming())
         && incoming().updatedAt == request.time
-        && isAdmin();
+        && (isAdmin() || isTeacher());
       allow update: if isValidId(attendanceKey)
         && isValidStudentAttendancePublic(incoming())
         && incoming().studentId == existing().studentId
         && incoming().year == existing().year
         && incoming().updatedAt == request.time
-        && isAdmin();
+        && (isAdmin() || isTeacher());
       allow delete: if isValidId(attendanceKey) && isAdmin();
     }
 

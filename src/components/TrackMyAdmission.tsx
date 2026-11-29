@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -78,7 +78,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
   const [searching, setSearching] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [notFound, setNotFound] = useState(false);
-  const [rateLimitCountdown, setRateLimitCountdown] = useState(0);
 
   // Resolved public tracking records (zero sensitive fee/PII data)
   const [maskedMobileLabel, setMaskedMobileLabel] = useState('');
@@ -91,14 +90,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
   const [legacySummary, setLegacySummary] = useState<LegacyIndexSummaryDto | null>(null);
   const [legacyMobileInput, setLegacyMobileInput] = useState('');
   const [unlockingLegacy, setUnlockingLegacy] = useState(false);
-
-  useEffect(() => {
-    if (rateLimitCountdown <= 0) return;
-    const t = window.setInterval(() => {
-      setRateLimitCountdown((s) => (s > 1 ? s - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [rateLimitCountdown]);
 
   const resetResults = () => {
     setErrorMsg('');
@@ -119,7 +110,7 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (searching || rateLimitCountdown > 0) return;
+    if (searching) return;
 
     resetResults();
     const trimmed = queryInput.trim();
@@ -152,9 +143,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
       });
 
       if (!res.ok) {
-        if (res.code === 'RATE_LIMITED' && res.retryAfterSeconds) {
-          setRateLimitCountdown(res.retryAfterSeconds);
-        }
         if (res.code === 'APPLICATION_NOT_FOUND') {
           setNotFound(true);
           return;
@@ -308,19 +296,23 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
             <input
               type={mode === 'mobile' ? 'tel' : 'text'}
               inputMode={mode === 'mobile' ? 'tel' : 'text'}
-              maxLength={mode === 'mobile' ? 18 : 48}
+              maxLength={mode === 'mobile' ? 24 : 48}
               value={queryInput}
               onChange={(e) => {
+                const cleanedUnicode = e.target.value.replace(
+                  /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g,
+                  ''
+                );
                 if (mode === 'mobile') {
-                  // Preserve +, spaces, hyphens so pasted +91 6299475970 is never truncated
-                  setQueryInput(e.target.value.replace(/[^0-9+\-\s()]/g, '').slice(0, 18));
+                  // Preserve +, spaces, hyphens, parentheses so pasted +91 62994 75970 is never truncated
+                  setQueryInput(cleanedUnicode.replace(/[^0-9+\-\s()]/g, '').slice(0, 24));
                 } else {
-                  setQueryInput(e.target.value.toUpperCase());
+                  setQueryInput(cleanedUnicode.toUpperCase());
                 }
               }}
               placeholder={
                 mode === 'mobile'
-                  ? 'Enter Registered Mobile (e.g. 6299475970 or +91 6299475970)'
+                  ? 'Enter Registered Mobile (e.g. 6299475970 or +91 62994 75970)'
                   : mode === 'studentId'
                   ? 'Enter Student ID Number (e.g. ZOC-2026-482190)'
                   : 'Enter Application Reference (e.g. ZOC2026-37460)'
@@ -331,7 +323,7 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
 
           <button
             type="submit"
-            disabled={searching || rateLimitCountdown > 0}
+            disabled={searching}
             className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold tracking-wide transition-colors whitespace-nowrap cursor-pointer shadow-xs"
           >
             {searching ? (
@@ -339,8 +331,6 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
                 <Loader2 className="w-4 h-4 animate-spin" />
                 SEARCHING...
               </>
-            ) : rateLimitCountdown > 0 ? (
-              `WAIT ${rateLimitCountdown}s`
             ) : (
               <>
                 <Search className="w-4 h-4" />
@@ -669,8 +659,17 @@ export const TrackMyAdmission: React.FC<TrackMyAdmissionProps> = ({
                 <p className="font-semibold text-gray-900 mt-0.5">{selectedRecord.course}</p>
               </div>
               <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
-                <p className="text-[11px] text-gray-500">Batch Timing</p>
-                <p className="font-semibold text-gray-900 mt-0.5">{selectedRecord.batch}</p>
+                <p className="text-[11px] text-gray-500">Batch &amp; Timing</p>
+                <p className="font-semibold text-gray-900 mt-0.5">
+                  {selectedRecord.batchName && selectedRecord.batchName !== selectedRecord.batchTiming
+                    ? selectedRecord.batchName
+                    : selectedRecord.batch}
+                </p>
+                {selectedRecord.batchTiming && (
+                  <p className="text-[11px] font-mono text-violet-700 mt-0.5">
+                    {selectedRecord.batchTiming}
+                  </p>
+                )}
               </div>
               <div className="rounded-xl bg-gray-50 border border-gray-100 p-3">
                 <p className="text-[11px] text-gray-500">Admission Status</p>

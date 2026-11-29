@@ -305,6 +305,28 @@ export const DIRTY_DOZEN_CASES: AdversarialPayloadCase[] = [
     docId: 'ZOC-2026-482190',
     expectedResult: 'PERMISSION_DENIED',
     enforcedBy: 'students allow get: if isValidId(studentId) && (isAdmin() || isTeacher())'
+  },
+  {
+    id: 28,
+    name: 'QR Exit Entry-Time Overwrite or Duplicate Exit',
+    collection: 'attendance',
+    operation: 'update',
+    auth: { uid: 'owner-uid', email: 'rikudatabackup@gmail.com', email_verified: true },
+    docId: 'att_ZOC-2026-482190_b1_2026-11-28',
+    payload: { source: 'qr', attendanceStatus: 'Present', entryTime: '2026-11-28T00:00:00Z' },
+    expectedResult: 'PERMISSION_DENIED',
+    enforcedBy: 'attendance allow update enforces existing().entryTime != null, incoming().entryTime == existing().entryTime, and existing().exitTime == null'
+  },
+  {
+    id: 29,
+    name: 'Teacher Unauthorized Attendance Write',
+    collection: 'attendance',
+    operation: 'update',
+    auth: { uid: 'teacher-uid', email: 'teacher@zoc.edu', email_verified: true },
+    docId: 'att_ZOC-2026-482190_b1_2026-11-28',
+    payload: { attendanceStatus: 'Absent', source: 'manual' },
+    expectedResult: 'PERMISSION_DENIED',
+    enforcedBy: 'attendance allow create/update/delete strictly require isAdmin(); teachers have read-only access'
   }
 ];
 

@@ -64,7 +64,8 @@ interface AdminAttendancePanelProps {
   auditLogs: AttendanceAuditLog[];
   holidays: AttendanceHoliday[];
   settings: InstituteSettings;
-  onOpenScanner: () => void;
+  readOnly?: boolean;
+  onOpenScanner?: () => void;
   onToast: (message: string) => void;
 }
 
@@ -98,6 +99,7 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
   auditLogs,
   holidays,
   settings,
+  readOnly = false,
   onOpenScanner,
   onToast,
 }) => {
@@ -579,20 +581,24 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-lg sm:text-xl font-bold text-gray-900">
-            Attendance Management
+            {readOnly ? 'Attendance History (Teacher View)' : 'Attendance Management'}
           </h1>
           <p className="text-xs sm:text-sm text-gray-500">
-            Live QR attendance tracking, batch schedules, manual corrections with audit logs, and Excel/PDF reports.
+            {readOnly
+              ? 'View Daily, Monthly, and Yearly attendance with Entry/Exit times, Present/Absent totals, and Attendance %.'
+              : 'Live QR attendance tracking, Daily/Monthly/Yearly history, manual corrections with audit logs, and Excel/PDF reports.'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onOpenScanner}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap self-start sm:self-auto cursor-pointer"
-        >
-          <QrCode className="w-4 h-4" />
-          Open Auto QR Scanner
-        </button>
+        {!readOnly && onOpenScanner && (
+          <button
+            type="button"
+            onClick={onOpenScanner}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap self-start sm:self-auto cursor-pointer"
+          >
+            <QrCode className="w-4 h-4" />
+            Open Auto QR Scanner
+          </button>
+        )}
       </div>
 
       {/* 4 Live KPI Cards */}
@@ -627,14 +633,19 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
 
       {/* Sub-Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-gray-100 border border-gray-200/80 w-fit">
-        {(
-          [
-            { id: 'daily', label: 'Daily & Students' },
-            { id: 'batches', label: 'Batch-Wise' },
-            { id: 'reports', label: 'Monthly & Annual Reports' },
-            { id: 'holidays', label: 'Holidays & Schedule' },
-            { id: 'audit', label: `Audit Log (${auditLogs.length})` },
-          ] as const
+        {(readOnly
+          ? ([
+              { id: 'daily', label: 'Daily Attendance' },
+              { id: 'batches', label: 'Batch-Wise' },
+              { id: 'reports', label: 'Monthly & Yearly Reports' },
+            ] as const)
+          : ([
+              { id: 'daily', label: 'Daily Attendance' },
+              { id: 'batches', label: 'Batch-Wise' },
+              { id: 'reports', label: 'Monthly & Yearly Reports' },
+              { id: 'holidays', label: 'Holidays & Schedule' },
+              { id: 'audit', label: `Audit Log (${auditLogs.length})` },
+            ] as const)
         ).map((t) => (
           <button
             key={t.id}
@@ -828,19 +839,17 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
                         <p className="text-emerald-700">
                           In: {dayRecord?.entryTime ? formatIstShortTime(dayRecord.entryTime) : '—'}
                         </p>
-                        {dayRecord?.exitTime && (
-                          <p className="text-violet-700">
-                            Out: {formatIstShortTime(dayRecord.exitTime)}
-                          </p>
-                        )}
+                        <p className={dayRecord?.exitTime ? 'text-violet-700' : 'text-gray-400'}>
+                          Out: {dayRecord?.exitTime ? formatIstShortTime(dayRecord.exitTime) : '—'}
+                        </p>
                       </td>
                       <td className="py-3 font-mono text-xs font-semibold text-violet-700 tabular-nums">
                         {analytics.selectedMonthSummary.scheduledDays > 0
                           ? `${analytics.selectedMonthSummary.percentage.toFixed(1)}%`
                           : '—'}
-                        <div className="text-[10px] font-normal text-gray-400">
-                          {analytics.selectedMonthSummary.presentDays}/
-                          {analytics.selectedMonthSummary.scheduledDays} days
+                        <div className="text-[10px] font-normal text-gray-500">
+                          P: {analytics.selectedMonthSummary.presentDays} · A:{' '}
+                          {analytics.selectedMonthSummary.absentDays}
                         </div>
                       </td>
                       <td className="py-3 text-right whitespace-nowrap space-x-1.5">
@@ -857,14 +866,16 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
                           <Eye className="w-3.5 h-3.5" />
                           Calendar
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenManualCorrection(student, selectedDate)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 text-xs font-semibold cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          Correct
-                        </button>
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenManualCorrection(student, selectedDate)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-gray-50 border border-gray-200 text-gray-700 text-xs font-semibold cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            Correct
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -975,7 +986,7 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                Annual Report ({filterYear})
+                Yearly Attendance ({filterYear})
               </button>
             </div>
 
@@ -1064,7 +1075,7 @@ export const AdminAttendancePanel: React.FC<AdminAttendancePanelProps> = ({
       {/* ================================================================= */}
       {/* SUB-TAB 4: HOLIDAYS & NOT-SCHEDULED CLASS DATES                   */}
       {/* ================================================================= */}
-      {subTab === 'holidays' && (
+      {subTab === 'holidays' && !readOnly && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <form
             onSubmit={handleAddHoliday}

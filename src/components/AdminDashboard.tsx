@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { signOut, User } from 'firebase/auth';
 import {
+  Activity,
   AlertCircle,
   Atom,
   Ban,
@@ -97,6 +98,7 @@ import { AdminPendingFeesPanel } from './AdminPendingFeesPanel';
 import { AdminQrScanner } from './AdminQrScanner';
 import { AdminSocialLinksPanel } from './AdminSocialLinksPanel';
 import { AdminStorageMonitor } from './AdminStorageMonitor';
+import { AdminSystemHealthPanel } from './AdminSystemHealthPanel';
 import {
   AdminStudentSearchPanel,
   CompleteStudentRecordModal,
@@ -214,6 +216,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             prev ? list.find((s) => s.studentId === prev.studentId) || prev : null
           );
         },
+        onAttendance: (list) => {
+          setAttendance(list);
+          setCollectionsLoaded((prev) => (prev.attendance ? prev : { ...prev, attendance: true }));
+        },
+        onAttendanceHolidays: setAttendanceHolidays,
         onTeacherBanners: setTeacherBanners,
         onSettings: setSettings,
         onError: (err) => setSyncError(err.message),
@@ -644,6 +651,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           label: 'Students & ID Cards',
           icon: <IdCard className="w-4 h-4" />,
         },
+        {
+          id: 'attendance',
+          label: 'Attendance History',
+          icon: <CalendarCheck className="w-4 h-4" />,
+        },
+        {
+          id: 'scanner',
+          label: 'QR Scanner',
+          icon: <QrCode className="w-4 h-4" />,
+        },
       ]
     : [
         { id: 'overview', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
@@ -696,6 +713,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         { id: 'social', label: 'Social & Batch Links', icon: <Link2 className="w-4 h-4" /> },
         { id: 'notices', label: 'Notices & Courses', icon: <Bell className="w-4 h-4" /> },
         { id: 'storage', label: 'Storage Management', icon: <HardDrive className="w-4 h-4" /> },
+        { id: 'systemHealth', label: 'System Health', icon: <Activity className="w-4 h-4" /> },
         { id: 'settings', label: 'Website Settings', icon: <Settings className="w-4 h-4" /> },
       ];
 
@@ -714,6 +732,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     'gallery',
     'notices',
     'storage',
+    'systemHealth',
     'settings',
   ];
   const isMoreTabActive = moreMenuTabs.includes(activeTab);
@@ -1808,7 +1827,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
-          {/* TAB 4: ATTENDANCE MANAGEMENT */}
+          {/* TAB 4: ATTENDANCE MANAGEMENT (Admin full access; Authorized Teachers read-only history) */}
           {activeTab === 'attendance' && (
             <AdminAttendancePanel
               adminEmail={user.email || 'admin'}
@@ -1819,29 +1838,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               auditLogs={attendanceAuditLogs}
               holidays={attendanceHolidays}
               settings={settings}
+              readOnly={isTeacherOnly}
               onOpenScanner={() => setActiveTab('scanner')}
               onToast={showToast}
             />
           )}
 
-          {/* TAB 5: AUTOMATIC QR ATTENDANCE SCANNER */}
+          {/* TAB 5: MANUAL ENTRY / EXIT QR ATTENDANCE SCANNER (Admin & Authorized Teachers) */}
           {activeTab === 'scanner' && (
             <AdminQrScanner
-              adminEmail={user.email || 'admin'}
+              adminEmail={user.email || (isTeacherOnly ? 'teacher' : 'admin')}
               students={students}
               batches={batches}
               attendance={attendance}
               scanHistory={scanHistory}
               settings={settings}
-              onToggleExitTracking={async (enabled) => {
-                const { id: _id, updatedAt: _u, ...rest } = settings;
-                await saveInstituteSettings({ ...rest, attendanceExitTracking: enabled });
-                showToast(
-                  enabled
-                    ? 'Separate Entry & Exit QR tracking enabled.'
-                    : 'Single daily attendance scan mode enabled.'
-                );
-              }}
+              onToggleExitTracking={
+                isTeacherOnly
+                  ? undefined
+                  : async (enabled) => {
+                      const { id: _id, updatedAt: _u, ...rest } = settings;
+                      await saveInstituteSettings({ ...rest, attendanceExitTracking: enabled });
+                      showToast(
+                        enabled
+                          ? 'Separate Entry & Exit QR tracking enabled.'
+                          : 'Single daily attendance scan mode enabled.'
+                      );
+                    }
+              }
             />
           )}
 
@@ -1966,6 +1990,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           )}
 
+          {/* TAB: ADMIN-ONLY SYSTEM HEALTH & ERROR MONITORING */}
+          {activeTab === 'systemHealth' && !isTeacherOnly && (
+            <AdminSystemHealthPanel
+              attendance={attendance}
+              onOpenScanner={() => setActiveTab('scanner')}
+              onOpenAttendance={() => setActiveTab('attendance')}
+            />
+          )}
+
           {/* TAB 9: SETTINGS, ID CARD TEACHER PROFILE & ADMINS */}
           {activeTab === 'settings' && !isTeacherOnly && (
             <AdminSettingsPanel
@@ -1980,7 +2013,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* Mobile Bottom Navigation Bar */}
       {isTeacherOnly ? (
-        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 backdrop-blur-sm border-t border-gray-200 grid grid-cols-2">
+        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 backdrop-blur-sm border-t border-gray-200 grid grid-cols-3">
           <button
             type="button"
             onClick={() => setActiveTab('teacherBanners')}
@@ -1989,7 +2022,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             }`}
           >
             <Sparkles className="w-4 h-4" />
-            <span>Batches &amp; Banners</span>
+            <span>Batches</span>
           </button>
           <button
             type="button"
@@ -1999,7 +2032,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             }`}
           >
             <IdCard className="w-4 h-4" />
-            <span>Students &amp; ID Cards</span>
+            <span>Students</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('attendance')}
+            className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer ${
+              activeTab === 'attendance' ? 'text-violet-700' : 'text-gray-500'
+            }`}
+          >
+            <CalendarCheck className="w-4 h-4" />
+            <span>Attendance</span>
           </button>
         </nav>
       ) : (
